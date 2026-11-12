@@ -57,6 +57,7 @@ class PlayUrl:
     type: str
     url: str
     file_size: int = 0
+    quality_level: int | None = None
 
     @property
     def codec(self) -> str:
@@ -71,11 +72,23 @@ class PlayUrl:
 
     @property
     def is_m4a(self) -> bool:
-        return self.type.startswith("M4A") or ".m4a" in self.url.lower()
+        return self.codec in {"M4A", "ALAC"} or ".m4a" in self.url.lower()
 
     @property
     def ext(self) -> str:
-        return ".m4a" if self.is_m4a else ".mp3"
+        if self.is_m4a:
+            return ".m4a"
+        return {"FLAC": ".flac", "WAV": ".wav", "OPUS": ".opus",
+                "AAC": ".aac"}.get(self.codec, ".mp3")
+
+
+def _rank_play_urls(resources: list[PlayUrl]) -> list[PlayUrl]:
+    # All levels must be known before comparing them; old/mixed responses retain
+    # their established bitrate/codec ordering rather than assigning guessed levels.
+    levels_known = all(type(play.quality_level) is int for play in resources)
+    return sorted(resources, key=lambda play: (
+        play.quality_level if levels_known else 0, _type_score(play.type),
+    ), reverse=True)
 
 
 @dataclass
@@ -96,6 +109,8 @@ class DownloadTask:
     last_error_code: str = ""
     last_error_msg: str = ""
     id: int | None = None
+    scope: str = ""
+    actual_format: str = ""
 
 
 @dataclass
@@ -109,17 +124,19 @@ class Track:
 
     def available_play_urls(self) -> list[PlayUrl]:
         """返回带有效地址的资源，并按音质协商规则从高到低排序。"""
-        return sorted(
-            (p for p in self.play_urls if p.url),
-            key=lambda p: _type_score(p.type),
-            reverse=True,
-        )
+        return _rank_play_urls([play for play in self.play_urls if play.url])
 
     def select(self, quality: Quality) -> PlayUrl | None:
         """按音质协商选出一个可用的 PlayUrl。"""
         by_type = {p.type: p for p in self.play_urls if p.url}
-        chosen = quality.negotiate(list(by_type.keys()))
-        return by_type.get(chosen) if chosen else None
+        ranked = _rank_play_urls(list(by_type.values()))
+        if not ranked:
+            return None
+        if quality is Quality.HIGH:
+            return ranked[0]
+        if quality is Quality.LOW:
+            return ranked[-1]
+        return ranked[1] if len(ranked) > 1 else ranked[0]
 
 
 @dataclass

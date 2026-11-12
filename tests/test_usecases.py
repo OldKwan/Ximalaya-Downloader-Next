@@ -297,10 +297,14 @@ def test_apk_concurrent_download_keeps_resolve_order(tmp_path):
     assert src.order == [str(i) for i in range(1, 6)]
 
 
-def test_apk_download_window_bounded_by_concurrency(tmp_path):
+def test_apk_download_window_bounded_by_concurrency(tmp_path, monkeypatch):
     """窗口信号量：任意时刻「已解析未完成下载」≤ 下载并发——窗口满后
     后续集的解析被挡住，受保护接口节奏仍然有界。"""
     import threading
+
+    # Two serialized 0–0.3s jitters can exceed the 0.5s observation window.
+    # This test exercises the semaphore boundary, so keep scheduling deterministic.
+    monkeypatch.setattr("xdl.application.usecases.random.uniform", lambda *_: 0)
 
     tracks = [AlbumTrack(str(i), f"第{i}集", i) for i in range(1, 6)]
     album = Album("123", "专辑", total=5, tracks=tracks)

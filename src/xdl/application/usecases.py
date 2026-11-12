@@ -24,7 +24,7 @@ from ..errors import (XdlError, AuthError, ConsecutiveFailureError,
 from ..ports import (Source, QualityAwareSource, MediaSink,
                      TrackResolvingMediaSink, ProgressReporter, TaskStore)
 
-_EXTS = (".m4a", ".mp3")
+_EXTS = (".m4a", ".mp3", ".flac", ".wav", ".opus", ".aac")
 _T = TypeVar("_T")
 
 
@@ -34,7 +34,7 @@ def _note(reporter: ProgressReporter | None, msg: str) -> None:
 
 
 async def _get_track(source: Source, track_id: str, quality: Quality) -> Track:
-    """APK 可按音质单次解析；旧 Source 保持原 get_track 调用。"""
+    """让支持音质选择的后端请求对应档位；旧 Source 保持原调用。"""
     if isinstance(source, QualityAwareSource):
         return await source.get_track_for_quality(track_id, quality)
     return await source.get_track(track_id)
@@ -240,6 +240,10 @@ class DownloadTrackUseCase:
             holder["task"] = task
             if task is not None and task.id is not None:
                 await self._store_call(reporter, self._store.mark_downloading, task.id)
+                save_resolution = getattr(self._store, "save_resolution", None)
+                if save_resolution is not None:
+                    await self._store_call(reporter, save_resolution, task.id,
+                                           target_path, play.type, play.file_size)
             await _write_media(
                 self._sink, url=play.url, track_id=track_id, quality=quality,
                 target_path=target_path, reporter=reporter,
@@ -515,7 +519,7 @@ class DownloadAlbumUseCase:
         ]
         if login_failures:
             await self._requeue_items([item for item, _error in login_failures], reporter)
-            _note(reporter, "APK 登录态缺失或已失效，已终止本批次；剩余任务保留待恢复。")
+            _note(reporter, "登录态缺失或已失效，已终止本批次；剩余任务保留待恢复。")
             raise login_failures[0][1]
 
         consecutive_failures = [
@@ -755,10 +759,15 @@ class DownloadAlbumUseCase:
             raise ApiError("未找到可用的播放地址。")
         filename = NamingPolicy.track_filename(at.title, play.ext,
                                                index=at.index, index_width=width)
+        target_path = os.path.join(album_dir, filename)
+        save_resolution = getattr(self._store, "save_resolution", None)
+        if save_resolution is not None and item.task and item.task.id is not None:
+            await self._store_call(None, save_resolution, item.task.id,
+                                   target_path, play.type, play.file_size)
         return _Resolved(
             item=item,
             url=play.url, quality=quality,
-            target_path=os.path.join(album_dir, filename),
+            target_path=target_path,
         )
 
     async def _write_one(self, resolved: "_Resolved") -> str:
@@ -787,7 +796,8 @@ class DownloadAlbumUseCase:
         return persist
 
     def _is_stopping(self) -> bool:
-        return self._stop_event is not None and self._stop_event.is_set()
+        return ((self._stop_event is not None and self._stop_event.is_set())
+                or (self._cancel_event is not None and self._cancel_event.is_set()))
 
     def _raise_if_stopping(self) -> None:
         if self._is_stopping():

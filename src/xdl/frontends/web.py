@@ -34,6 +34,13 @@ class TargetRequest(StrictModel):
     target: str = Field(min_length=1)
 
 
+class FavoritesDownloadRequest(StrictModel):
+    snapshot_id: str = Field(min_length=1, max_length=64)
+    all_tracks: bool = False
+    track_ids: list[str] = Field(default_factory=list, max_length=20000)
+    exclude_track_ids: list[str] = Field(default_factory=list, max_length=20000)
+
+
 class GenSignRequest(StrictModel):
     device_info_path: str | None = None
     repeat: int = Field(default=1, ge=1, le=20)
@@ -282,6 +289,26 @@ def create_app(runtime: WebRuntime | None = None) -> FastAPI:
     @app.post("/api/operations/resume", status_code=202)
     def resume():
         return service.start_resume()
+
+    @app.get("/api/favorites")
+    def favorites(limit: int = Query(default=100, ge=1, le=200),
+                  offset: int = Query(default=0, ge=0)):
+        return service.favorites_snapshot(limit=limit, offset=offset)
+
+    @app.post("/api/operations/favorites-refresh", status_code=202)
+    def favorites_refresh():
+        return service.start_favorites_refresh()
+
+    @app.post("/api/operations/favorites-download", status_code=202)
+    def favorites_download(body: FavoritesDownloadRequest):
+        return service.start_favorites_download(
+            body.snapshot_id, all_tracks=body.all_tracks, track_ids=body.track_ids,
+            exclude_track_ids=body.exclude_track_ids,
+        )
+
+    @app.post("/api/operations/favorites-resume", status_code=202)
+    def favorites_resume():
+        return service.start_favorites_resume()
 
     @app.post("/api/operations/formats", status_code=202)
     def formats(body: TargetRequest):

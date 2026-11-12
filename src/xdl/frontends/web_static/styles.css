@@ -29,6 +29,76 @@
   text-rendering: optimizeLegibility;
 }
 
+.favorites-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 18px 0;
+}
+
+#favorites-selected {
+  color: var(--ink-soft);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.favorites-table-wrap {
+  min-height: 240px;
+  border-bottom: 1px solid var(--line);
+  scroll-margin-top: calc(var(--topbar-height) + 16px);
+}
+
+.favorites-table-wrap[aria-busy="true"] { cursor: progress; }
+
+.favorites-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.favorites-table th,
+.favorites-table td {
+  padding: 16px 12px;
+  text-align: left;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.favorites-table th { color: var(--ink-soft); }
+.favorites-table th:first-child { width: 42px; }
+.favorites-table th:nth-child(2) { width: 48%; }
+.favorites-table th:nth-child(3) { width: 21%; }
+.favorites-table td { border-top: 1px solid var(--line); }
+.favorites-table tbody tr:hover { background: var(--surface-soft); }
+.favorites-table strong { font-weight: 600; }
+
+.favorite-album,
+.favorite-error {
+  display: block;
+  margin-top: 6px;
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+
+.favorite-error { color: var(--red); }
+
+@media (max-width: 680px) {
+  .favorites-actions .bulk-spacer { display: none; }
+  #favorites-selected { flex-basis: 100%; }
+  .favorites-table, .favorites-table tbody { display: block; }
+  .favorites-table thead { display: none; }
+  .favorites-table tbody tr {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr);
+    padding: 12px 0;
+    border-top: 1px solid var(--line);
+  }
+  .favorites-table td { border: 0; padding: 6px 8px; }
+  .favorites-table td:first-child { grid-row: 1 / 4; }
+  .favorites-table td:nth-child(n+2) { grid-column: 2; }
+}
+
 * {
   box-sizing: border-box;
 }
@@ -2027,7 +2097,7 @@ input::placeholder {
   .nav-list {
     display: grid;
     width: 100%;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     padding: 6px 12px;
   }
 

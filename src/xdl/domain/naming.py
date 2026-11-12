@@ -26,3 +26,15 @@ class NamingPolicy:
             prefix = str(index).zfill(index_width) if index_width else str(index)
             name = f"{prefix} {name}"
         return f"{name}{ext}"
+
+    @classmethod
+    def favorite_filename(cls, title: str, track_id: str, ext: str,
+                          max_units: int = 180) -> str:
+        """Keep the id suffix while respecting Windows UTF-16 filename limits."""
+        name = re.sub(r"[\x00-\x1f]", "_", cls.sanitize(title)).rstrip(" .")
+        if re.match(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", name, re.I):
+            name = "_" + name
+        suffix = f" [{track_id}]{ext}"
+        budget = max_units - len(suffix.encode("utf-16-le")) // 2
+        name = name.encode("utf-16-le")[:max(0, budget) * 2].decode("utf-16-le", errors="ignore")
+        return (name.rstrip(" .") or "audio") + suffix

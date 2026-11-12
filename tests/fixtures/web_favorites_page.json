@@ -1,0 +1,30 @@
+{
+  "ret": 200,
+  "msg": "成功",
+  "data": {
+    "totalCount": 2,
+    "pageNum": 1,
+    "pageSize": 30,
+    "hasMore": false,
+    "tracksList": [
+      {
+        "trackCoverPath": "https://example.invalid/cover.jpg",
+        "trackId": 1001,
+        "trackTitle": "测试音频甲",
+        "albumName": "测试专辑",
+        "albumId": 2001,
+        "anchorName": "测试主播",
+        "anchorId": 3001,
+        "trackDuration": "03:00",
+        "trackPlayCount": 12,
+        "trackCreateAt": 1600000000000,
+        "trackCreateAtStr": "2020-09-13",
+        "trackUrl": "/sound/1001",
+        "albumUrl": "/album/2001",
+        "anchorUrl": "/zhubo/3001",
+        "isVideo": false
+      },
+      {"trackId": 1002, "trackTitle": "测试音频乙", "albumId": 2002, "albumName": "另一专辑"}
+    ]
+  }
+}

@@ -29,12 +29,13 @@ except ImportError:
     _HAS_CURL_CFFI = False
 
 from ..config import platform, sign as sign_conf
-from ..domain import Album, AlbumTrack, PlayUrl, Track
+from ..domain import Album, AlbumTrack, PlayUrl, Track, Quality
 from ..errors import (ApiError, AuthError, ConfigError, DecodeError,
                       NetworkError, RiskControlError)
 from ..risk import RiskEventRecorder
 from .decoder import WinEcbDecoder
 from .sign.py_sign import PySignProvider
+from ._quality import highest_available_level
 from .sign.cookies import (build_cookie_header, clear_cookie_cache,
                            extract_cookies_from_profile,
                            ensure_pc_device_cookies, is_login_cookie,
@@ -144,8 +145,12 @@ class PcHttpSource:
         # 运行态
         self._cookie_header: str = ""
         self._authenticated: bool | None = None
+        self._supplied_cookies: list[dict] | None = None
 
     # ---- Source 端口：会话生命周期 ----
+    def use_browser_cookies(self, cookies: list[dict]) -> None:
+        self._supplied_cookies = [dict(cookie) for cookie in cookies]
+
     async def open(self) -> None:
         await self._load_cookies()
         self._ensure_sign()
@@ -190,12 +195,15 @@ class PcHttpSource:
         return self._win_decoder
 
     async def _load_cookies(self) -> None:
-        cached = (
-            await asyncio.to_thread(
-                load_cached_cookies, self._cookies_cache_path, self._cookie_max_age
+        cached = self._supplied_cookies
+        self._supplied_cookies = None
+        if cached is None:
+            cached = (
+                await asyncio.to_thread(
+                    load_cached_cookies, self._cookies_cache_path, self._cookie_max_age
+                )
+                if self._cookies_cache_path else None
             )
-            if self._cookies_cache_path else None
-        )
         if cached and is_login_cookie(cached):
             # Web 端登录态缺 PC 客户端设备 Cookie（install_id/1&_device/
             # channel），baseInfo 会因此风控；按客户端格式补全并回写缓存。
@@ -338,7 +346,10 @@ class PcHttpSource:
     async def get_track(self, track_id: str) -> Track:
         return await asyncio.to_thread(self._get_track_sync, str(track_id))
 
-    def _get_track_sync(self, track_id: str) -> Track:
+    async def get_track_for_quality(self, track_id: str, quality: Quality) -> Track:
+        return await asyncio.to_thread(self._get_track_sync, str(track_id), quality=quality)
+
+    def _get_track_sync(self, track_id: str, *, quality: Quality = Quality.STANDARD) -> Track:
         started = time.perf_counter()
         self._request_index += 1
         request_index = self._request_index
@@ -351,7 +362,7 @@ class PcHttpSource:
                     "可能是付费内容、地区限制或账号无权限。"
                 )
             # 2) 播放地址（track/quality）
-            track = self._fetch_track_quality(track_id)
+            track = self._fetch_track_quality(track_id, quality=quality)
             self._record(track_id, started, "success", None, None,
                          request_index)
             return track
@@ -385,7 +396,7 @@ class PcHttpSource:
                            authenticated=self._authenticated)
         return bool(data.get("canPlay"))
 
-    def _fetch_track_quality(self, track_id: str) -> Track:
+    def _fetch_track_quality(self, track_id: str, *, quality: Quality = Quality.STANDARD) -> Track:
         """调 track/quality 取音质与播放地址。"""
         url = platform.TRACK_QUALITY_URL.format(
             track_id=track_id, ts=int(time.time() * 1000),
@@ -414,6 +425,10 @@ class PcHttpSource:
         result = result.get("result") or {}
         play_path_dto = result.get("playPathDto") or {}
 
+        level = highest_available_level(body) if quality is Quality.HIGH else 1
+        if level != 1:
+            return self._fetch_paid_track(track_id, quality_level=level)
+
         play_urls: list[PlayUrl] = []
         for field, qtype, size_field in _PLAY_PATH_FIELDS:
             raw = play_path_dto.get(field)
@@ -430,7 +445,7 @@ class PcHttpSource:
             # VIP/付费曲目：playPathDto 通常只有 size 字段、明文地址全空，
             # 播放地址要走 baseInfo 加密 playUrlList 解密链路（PC 客户端
             # 同样先调 baseInfo 再解密，抓包记录不入库）。
-            return self._fetch_paid_track(track_id)
+            return self._fetch_paid_track(track_id, quality_level=level)
         return Track(
             track_id=str(track_id),
             title=result.get("title") or str(track_id),
@@ -439,7 +454,7 @@ class PcHttpSource:
             is_authorized=True,
         )
 
-    def _fetch_paid_track(self, track_id: str) -> Track:
+    def _fetch_paid_track(self, track_id: str, *, quality_level: int = 1) -> Track:
         """付费曲目兜底：baseInfo 加密 playUrlList → WinEcbDecoder 解密。
 
         PC 客户端对 VIP 音频的实际链路：play/v1/audio 判权通过后，播放地址
@@ -455,7 +470,7 @@ class PcHttpSource:
         params = {
             "device": "win",
             "trackId": str(track_id),
-            "trackQualityLevel": "1",
+            "trackQualityLevel": str(quality_level),
         }
         headers = self._headers(
             platform.SOUND_URL.format(track_id=track_id),
@@ -496,6 +511,7 @@ class PcHttpSource:
                 type=item.get("type", ""),
                 url=real,
                 file_size=int(item.get("fileSize", 0) or 0),
+                quality_level=item.get("qualityLevel"),
             ))
         if not play_urls:
             raise ApiError(
@@ -507,7 +523,7 @@ class PcHttpSource:
             track_id=str(track_id),
             title=track_info.get("title") or str(track_id),
             play_urls=play_urls,
-            is_paid=True,
+            is_paid=bool(track_info.get("isPaid", True)),
             is_authorized=True,
         )
 

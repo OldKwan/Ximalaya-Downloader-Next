@@ -37,7 +37,7 @@ def test_store_migrates_empty_db(tmp_path):
         indexes = {r[1] for r in conn.execute("PRAGMA index_list(download_task)")}
     finally:
         conn.close()
-    assert version == "3"
+    assert version == "4"
     assert {"download_task", "album_sync", "meta"} <= tables
     assert {"retryable", "index_width"} <= columns
     assert "idx_task_state_id" in indexes

@@ -324,6 +324,42 @@ class WebRuntime:
             return {"albums": [_album_result_dict(result) for result in results]}
         return self._start("resume", "恢复任务", True, run)
 
+    def favorites_snapshot(self, *, limit=100, offset=0) -> dict:
+        try:
+            return self._facade.favorites(limit=limit, offset=offset)
+        except XdlError as exc:
+            return {"identity": None, "snapshot": None, "tracks": [],
+                    "page": {"limit": limit, "offset": 0, "total": 0},
+                    "error": str(exc), "category": exc.category}
+
+    def start_favorites_refresh(self) -> dict:
+        return self._start("favorites_refresh", "读取我的喜欢", True,
+                           lambda reporter, cancel: self._facade.refresh_favorites(
+                               reporter=reporter, cancel=cancel))
+
+    def start_favorites_download(self, snapshot_id, *, all_tracks=False, track_ids=None, exclude_track_ids=None) -> dict:
+        # Validate and persist the exact selected set before accepting the operation.
+        with self._lock:
+            if self._operation and self._operation["status"] == "running":
+                raise OperationBusyError("有操作正在运行，请等待或停止后再下载收藏。")
+            prepared = self._facade.prepare_favorites(
+                snapshot_id, all_tracks=all_tracks, track_ids=track_ids, exclude_track_ids=exclude_track_ids,
+            )
+
+            def run(reporter, cancel):
+                result = self._facade.download_favorites(
+                    prepared=prepared, reporter=reporter, cancel=cancel,
+                )
+                return {"album": _album_result_dict(result)}
+
+            return self._start("favorites_download", "下载我的喜欢", True, run)
+
+    def start_favorites_resume(self) -> dict:
+        def run(reporter, cancel):
+            result = self._facade.resume_favorites(reporter=reporter, cancel=cancel)
+            return {"album": _album_result_dict(result)}
+        return self._start("favorites_resume", "恢复收藏下载", True, run)
+
     def start_formats(self, target: str) -> dict:
         target = target.strip()
         if not target:
@@ -481,6 +517,8 @@ class WebRuntime:
                     "已停止，进度可以继续恢复。" if stopped else "操作已完成。"
                 )
                 self._operation["result"] = result
+                if self._operation["kind"] in {"favorites_download", "favorites_resume"}:
+                    self._operation["message"] = result["album"]["summary"]
                 self._operation["finished_at"] = _now()
         except CancelledByUser as exc:
             self._finish_error(operation_id, "stopped", exc)
@@ -548,6 +586,8 @@ def _task_dict(task: DownloadTask) -> dict:
         "attempts": task.attempts,
         "last_error_code": task.last_error_code,
         "last_error_msg": task.last_error_msg,
+        "scope": task.scope,
+        "actual_format": task.actual_format,
     }
 
 

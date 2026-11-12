@@ -3,7 +3,8 @@
 
 单曲解析走「让页面自己签名」：加载已登录的 /sound 页，页面内 du_web_sdk 生成
 xm-sign 并发出 baseInfo 请求，适配器只读监听网络响应并提取目标 trackId 的结果。
-不注入或改写页面的 XHR/fetch；仅在页面没有自行发起目标请求时点击播放控件。
+最高音质先查询账号可选档位，再调整目标播放请求的音质参数。
+页面没有自行发起目标请求时点击播放控件。
 
 平台 du_web_sdk 对 baseInfo 有自动化环境风控。这里自己启动真实 Chrome，再用
 Playwright `connect_over_cdp` 接管，登录态持久化在专用 Profile。但 2026-07-11 复测
@@ -35,11 +36,12 @@ from urllib.parse import parse_qs, urlparse
 import requests
 
 from ..config import platform
-from ..domain import Track, PlayUrl, Album, AlbumTrack
+from ..domain import Track, PlayUrl, Album, AlbumTrack, Quality
 from ..errors import (XdlError, ApiError, AuthError, CancelledByUser,
                       NetworkError, ConfigError, RiskControlError)
 from ..ports import Decoder
 from ..risk import RiskEventRecorder
+from ._quality import highest_available_level, playback_quality_url, quality_response_ok, quality_url
 from .sign.cookies import (
     device_cookie_delete_targets,
     filter_cookies_for_domain,
@@ -361,8 +363,12 @@ class ChromeSource:
         # `xdl login` 成功时，在关闭 Chrome 前捕获目标域 Cookie；HttpSource 随后
         # 取走并写入 JSON 缓存，避免为导出而用不同凭据存储参数重启同一 Profile。
         self._login_cookies: list[dict] = []
+        self._supplied_cookies: list[dict] | None = None
 
     # ---- 会话生命周期（Source 端口） ----
+    def use_browser_cookies(self, cookies: list[dict]) -> None:
+        self._supplied_cookies = [dict(cookie) for cookie in cookies]
+
     async def open(self) -> None:
         if self._ctx is not None:
             return
@@ -381,6 +387,9 @@ class ChromeSource:
                 f"接管 {self._browser_name} 失败（端口 {self._port}）: {e}") from e
         self._ctx = (self._pw_browser.contexts[0] if self._pw_browser.contexts
                      else await self._pw_browser.new_context())
+        if self._supplied_cookies is not None:
+            await self._ctx.add_cookies(self._supplied_cookies)
+            self._supplied_cookies = None
         try:
             self._authenticated = _has_login_cookie(
                 await self._ctx.cookies(platform.BASE)
@@ -590,7 +599,22 @@ class ChromeSource:
                 self._proc = None
 
     # ---- Source 端口：单曲（每次开独立 page，支持并发） ----
-    async def get_track(self, track_id: str) -> Track:
+    async def get_track_for_quality(self, track_id: str, quality: Quality) -> Track:
+        if quality is not Quality.HIGH:
+            return await self.get_track(track_id)
+        if self._ctx is None:
+            raise NetworkError("会话未打开，请先 await open()。")
+        from playwright.async_api import Error as PlaywrightError
+        level = 1
+        try:
+            response = await self._ctx.request.get(quality_url(track_id), timeout=self._timeout * 1000)
+            if quality_response_ok(response.status):
+                level = highest_available_level(await response.json())
+        except (PlaywrightError, ValueError, TypeError) as exc:
+            raise NetworkError(f"音质查询失败，请稍后重试。{exc}") from exc
+        return await self.get_track(track_id, quality_level=level)
+
+    async def get_track(self, track_id: str, *, quality_level: int = 1) -> Track:
         if self._ctx is None:
             raise NetworkError("会话未打开，请先 await open()。")
         started = time.perf_counter()
@@ -603,14 +627,14 @@ class ChromeSource:
         recorded = False
         try:
             page = await self._ctx.new_page()
-            node, last_err = await self._capture_base_info(page, track_id)
+            node, last_err = await self._capture_base_info(page, track_id, quality_level=quality_level)
             # 撞到图形验证码：切/用有头弹窗，让用户手动过一次验证码后在有头会话里恢复
             # （给足时间，不需要敲回车，轮询到成功的 baseInfo 即恢复）。上一次有头等待
             # 仍没等到用户过验证码时不再重复白等。
             if (not node and _needs_captcha_fallback(last_err)
                     and self._risk_fallback_headful and not self._recovery_failed):
                 page, node, last_err = await self._recover_via_headful(
-                    page, track_id)
+                    page, track_id, quality_level=quality_level)
             if not node:
                 ret = last_err.get("ret") if isinstance(last_err, dict) else None
                 msg = last_err.get("msg") if isinstance(last_err, dict) else None
@@ -633,6 +657,7 @@ class ChromeSource:
                     type=item.get("type", ""),
                     url=self._decoder.decode(enc),
                     file_size=item.get("fileSize", 0) or 0,
+                    quality_level=item.get("qualityLevel"),
                 ))
             self._record_risk_event(track_id, started, "success", None, None,
                                     observed_in_flight, started_at, request_index)
@@ -891,7 +916,17 @@ class ChromeSource:
         raise NetworkError(
             f"{self._browser_name} 调试端口 {self._port} 未就绪（启动超时）。")
 
-    async def _capture_base_info(self, page, track_id: str, timeout: float | None = None):
+    async def _route_quality(self, page, track_id, level):
+        if level == 1:
+            return
+
+        async def choose_quality(route):
+            await route.continue_(url=playback_quality_url(route.request.url, track_id, level))
+
+        await page.route("**/mobile-playpage/track/v3/baseInfo/**", choose_quality)
+
+    async def _capture_base_info(self, page, track_id: str, timeout: float | None = None,
+                                 *, quality_level: int = 1):
         wait_budget = self._timeout if timeout is None else timeout
         queue: asyncio.Queue = asyncio.Queue(maxsize=1)
         tasks: set[asyncio.Task] = set()
@@ -919,6 +954,7 @@ class ChromeSource:
 
         page.on("response", on_response)
         try:
+            await self._route_quality(page, track_id, quality_level)
             await self._apply_ua_override(page)
             await page.goto(platform.SOUND_URL.format(track_id=track_id),
                             wait_until="domcontentloaded")
@@ -1008,7 +1044,7 @@ class ChromeSource:
         except Exception:
             pass
 
-    async def _recover_via_headful(self, page, track_id: str):
+    async def _recover_via_headful(self, page, track_id: str, *, quality_level: int = 1):
         """无头撞验证码时切到有头，弹窗让用户手动过验证码，再在有头下重试本曲。
 
         不需要用户敲回车：有头窗口里过完验证码后，页面会自动放行 baseInfo，这里用
@@ -1031,7 +1067,7 @@ class ChromeSource:
         # 中途的 3005**，一直等到用户过完验证码、baseInfo 重发成功或长超时。
         recover_timeout = max(self._timeout, 180.0)
         node = await self._await_success_through_captcha(
-            recover_page, track_id, recover_timeout)
+            recover_page, track_id, recover_timeout, quality_level=quality_level)
         if node:
             return recover_page, node, None
         # 这次长时间等待仍没等到用户过验证码：后续曲目不再重复白等，直接熔断。
@@ -1040,7 +1076,7 @@ class ChromeSource:
                                     "timeout": True, "captcha": True}
 
     async def _await_success_through_captcha(self, page, track_id: str,
-                                             total_wait: float):
+                                             total_wait: float, *, quality_level: int = 1):
         """有头恢复专用：等待成功的 baseInfo，忽略过验证码前的 3005 等错误。
 
         关键：**不要在用户解验证码期间反复重发请求**——每次重发都会弹一个新的验证码
@@ -1075,6 +1111,7 @@ class ChromeSource:
         page.on("response", on_response)
         loop = asyncio.get_running_loop()
         try:
+            await self._route_quality(page, track_id, quality_level)
             await page.goto(platform.SOUND_URL.format(track_id=track_id),
                             wait_until="domcontentloaded")
             deadline = loop.time() + total_wait

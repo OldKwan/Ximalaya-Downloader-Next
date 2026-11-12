@@ -29,7 +29,9 @@ def build_facade(settings: Settings | None = None) -> Facade:
     def store_factory():
         return SqliteTaskStore(settings.task_db_path)
 
-    return Facade(source, sink, settings, store_factory=store_factory)
+    from .adapters.favorites import BrowserFavorites
+    return Facade(source, sink, settings, store_factory=store_factory,
+                  favorites_reader=BrowserFavorites(settings))
 
 
 def _build_source(settings: Settings, decoder, risk_recorder):

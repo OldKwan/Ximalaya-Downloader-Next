@@ -26,6 +26,10 @@
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
           <span>新建下载</span>
         </button>
+        <button class="nav-item" type="button" data-view="favorites" aria-label="我的喜欢">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8Z"/></svg>
+          <span>我的喜欢</span>
+        </button>
         <button class="nav-item" type="button" data-view="diagnostics">
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 18V9m5 9V5m5 13v-6m5 6V3"/></svg>
           <span>风控与诊断</span>
@@ -212,6 +216,46 @@
             <button class="pagination-button" id="task-page-next" type="button" data-action="tasks-next">
               下一页
             </button>
+          </div>
+        </nav>
+      </section>
+
+      <section class="view-panel" id="view-favorites" data-view-panel="favorites">
+        <div class="page-heading">
+          <div>
+            <h1>我的喜欢</h1>
+            <p class="page-description" id="favorites-identity">读取当前浏览器账号收藏的音频。</p>
+          </div>
+          <div class="heading-actions">
+            <button class="button secondary" id="favorites-refresh" type="button" data-action="favorites-refresh">读取收藏</button>
+            <button class="button secondary" id="favorites-resume" type="button" data-action="favorites-resume">恢复收藏下载</button>
+          </div>
+        </div>
+        <p id="favorites-message" class="page-description" role="status" aria-live="polite">正在载入收藏信息…</p>
+        <div class="favorites-actions">
+          <button class="button ghost" type="button" id="favorites-select-all" data-action="favorites-select-all">全选全部收藏</button>
+          <button class="button ghost" type="button" data-action="favorites-clear">取消选择</button>
+          <span id="favorites-selected" aria-live="polite">已选 0 条</span>
+          <span class="bulk-spacer"></span>
+          <button class="button secondary" id="favorites-download-picked" type="button" data-action="favorites-download-picked">下载所选</button>
+          <button class="button primary" id="favorites-download-all" type="button" data-action="favorites-download-all">全部下载最高音质</button>
+        </div>
+        <div class="favorites-table-wrap" id="favorites-table-wrap" aria-busy="false"
+             role="region" aria-label="收藏曲目" tabindex="-1">
+          <table class="favorites-table">
+            <thead><tr>
+              <th><input class="cbx" id="favorites-page-check" type="checkbox" aria-label="全选本页收藏"></th>
+              <th>曲目 / 所属专辑</th><th>状态</th><th>实际格式 / 码率</th>
+            </tr></thead>
+            <tbody id="favorites-list"></tbody>
+          </table>
+          <div class="empty-state" id="favorites-empty"><h2>读取你的喜欢</h2><p>登录后点击「读取收藏」，再选择要下载的音频。</p></div>
+        </div>
+        <nav class="task-pagination" aria-label="收藏分页">
+          <p id="favorites-page-summary" aria-live="polite">共 0 条</p>
+          <div class="pagination-actions">
+            <button class="pagination-button" id="favorites-previous" type="button" data-action="favorites-previous">上一页</button>
+            <button class="pagination-button" id="favorites-next" type="button" data-action="favorites-next">下一页</button>
           </div>
         </nav>
       </section>

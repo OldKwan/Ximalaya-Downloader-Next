@@ -31,6 +31,18 @@ const state = {
   handledTerminals: new Set(),
 };
 
+const favorites = {
+  payload: null,
+  offset: 0,
+  limit: 100,
+  picked: new Set(),
+  excluded: new Set(),
+  all: false,
+  key: "",
+  request: 0,
+  renderKey: "",
+};
+
 const polling = {
   timer: null,
   running: false,
@@ -62,6 +74,9 @@ const operationLabels = {
   gen_sign: "签名冒烟",
   extract_device: "设备信息采集",
   refresh_cookies: "登录凭据刷新",
+  favorites_refresh: "读取我的喜欢",
+  favorites_download: "下载我的喜欢",
+  favorites_resume: "恢复收藏下载",
 };
 
 async function api(path, options = {}) {
@@ -503,6 +518,11 @@ function switchView(view) {
     item.classList.toggle("is-active", item.dataset.view === view);
   });
   if (view === "diagnostics" && !state.riskLoaded) loadRiskReport();
+  if (view === "favorites") loadFavorites();
+  // The same operation controls remain reachable from both download entry points.
+  if (["tasks", "favorites"].includes(view)) {
+    $(`#view-${view} .page-heading`).after($("#operation-strip"));
+  }
   if (view === "tasks" && Date.now() - polling.lastTaskRefreshAt > IDLE_TASK_POLL_MS) {
     loadTaskPage();
   }
@@ -891,6 +911,7 @@ function renderOperation() {
     ? `● ${operation.label} · XDL`
     : "XDL · 下载任务";
   handleOperationTerminal(operation);
+  renderFavoritesActions();
 }
 
 function handleOperationTerminal(operation) {
@@ -916,6 +937,12 @@ function handleOperationTerminal(operation) {
   if (["download_track", "download_album", "resume"].includes(operation.kind)) {
     window.setTimeout(() => loadTaskPage(), 100);
   }
+  if (operation.kind.startsWith("favorites_") || operation.kind === "resume") {
+    window.setTimeout(() => {
+      loadTaskPage();
+      if (state.view === "favorites") loadFavorites();
+    }, 100);
+  }
 }
 
 async function loadOperationResult(operationId) {
@@ -932,7 +959,7 @@ async function loadOperationResult(operationId) {
 function shouldShowResult(operation) {
   if (!operation.result) return false;
   if (["formats", "inspect_storage", "gen_sign", "extract_device", "refresh_cookies"].includes(operation.kind)) return true;
-  if (operation.kind === "download_album") {
+  if (["download_album", "favorites_download", "favorites_resume"].includes(operation.kind)) {
     const result = operation.result.album;
     return Boolean(result?.failed?.length || result?.risk_control || result?.incomplete);
   }
@@ -968,7 +995,7 @@ function resultMarkup(operation) {
   if (operation.kind === "refresh_cookies") {
     return `<p class="result-summary">已验证登录 token，并保存 ${result.cookie_count || 0} 个 Cookie。匿名结果不会覆盖缓存。</p><p><code>${escapeHtml(result.output_path || "")}</code></p>`;
   }
-  if (operation.kind === "download_album") return albumMarkup(result.album);
+  if (["download_album", "favorites_download", "favorites_resume"].includes(operation.kind)) return albumMarkup(result.album);
   if (operation.kind === "resume") return (result.albums || []).map(albumMarkup).join("");
   return `<pre class="json-output">${escapeHtml(JSON.stringify(result, null, 2))}</pre>`;
 }
@@ -1213,6 +1240,7 @@ async function loadBootstrap(populateSettings = true) {
       polling.lastTaskRefreshAt = Date.now();
     }
     if (populateSettings || !state.settingsPopulated) populateSettingsForm();
+    if (state.view === "favorites") loadFavorites();
   } catch (error) {
     toast(`无法载入 WebUI：${error.message}`, "error");
   }
@@ -1290,6 +1318,7 @@ async function refreshRuntime({ forceTasks = false } = {}) {
     const taskDue = Date.now() - polling.lastTaskRefreshAt >= taskInterval;
     if (forceTasks || wasRunning !== isRunning || taskDue) {
       await loadTaskPage();
+      if (state.view === "favorites") await loadFavorites();
     }
   } finally {
     polling.running = false;
@@ -1398,6 +1427,8 @@ async function saveSettings() {
     renderHeader();
     renderApkAccounts();
     populateSettingsForm();
+    clearFavoriteSelection();
+    if (state.view === "favorites") loadFavorites();
     toast("设置已保存，运行器已重新加载");
     window.setTimeout(() => refreshRuntime({ forceTasks: true }), 100);
   } catch (error) {
@@ -1421,6 +1452,137 @@ function changeTaskPage(direction) {
   state.page.offset = Math.max(0, Number(state.page.offset || 0) + direction * step);
   loadTaskPage();
   $("#task-table-wrap").scrollIntoView({ block: "start", behavior: "smooth" });
+}
+
+function clearFavoriteSelection() {
+  favorites.picked.clear();
+  favorites.excluded.clear();
+  favorites.all = false;
+  renderFavorites();
+}
+
+function favoriteIsPicked(id) {
+  return favorites.all ? !favorites.excluded.has(id) : favorites.picked.has(id);
+}
+
+function pickFavorite(id, checked) {
+  if (favorites.all) {
+    if (checked) favorites.excluded.delete(id);
+    else favorites.excluded.add(id);
+  } else if (checked) favorites.picked.add(id);
+  else favorites.picked.delete(id);
+}
+
+async function loadFavorites() {
+  const request = ++favorites.request;
+  $("#favorites-table-wrap").setAttribute("aria-busy", "true");
+  try {
+    const payload = await api(`/api/favorites?limit=${favorites.limit}&offset=${favorites.offset}`);
+    if (request !== favorites.request) return;
+    const key = `${payload.identity?.uid || ""}:${payload.identity?.browser || ""}:${payload.identity?.backend || ""}:${payload.snapshot?.id || ""}`;
+    if (key !== favorites.key) {
+      favorites.picked.clear();
+      favorites.excluded.clear();
+      favorites.all = false;
+      favorites.key = key;
+    }
+    favorites.payload = payload;
+    favorites.offset = payload.page?.offset || 0;
+    renderFavorites();
+    return true;
+  } catch (error) {
+    $("#favorites-message").textContent = `收藏信息载入失败，请重试。${error.message}`;
+    favorites.payload = null;
+    renderFavoritesActions();
+    return false;
+  } finally {
+    if (request === favorites.request) $("#favorites-table-wrap").setAttribute("aria-busy", "false");
+  }
+}
+
+function renderFavoritesActions() {
+  const payload = favorites.payload;
+  const busy = state.operation?.status === "running";
+  const supported = ["http", "pc", "chrome"].includes(state.settings?.source_backend);
+  const complete = Boolean(payload?.snapshot?.complete) && !payload?.error;
+  const count = favorites.all
+    ? Math.max(0, (payload?.snapshot?.count || 0) - favorites.excluded.size)
+    : favorites.picked.size;
+  $("#favorites-selected").textContent = `已选 ${count} 条 · 当前后端最高音质`;
+  $("#favorites-refresh").disabled = busy || !supported;
+  $("#favorites-refresh").textContent = payload?.snapshot ? "刷新收藏" : "读取收藏";
+  $("#favorites-resume").disabled = busy || !payload?.identity;
+  $("#favorites-select-all").disabled = busy || !complete || !payload?.snapshot?.count;
+  $("#favorites-download-picked").disabled = busy || !complete || count === 0;
+  $("#favorites-download-all").disabled = busy || !complete || !payload?.snapshot?.count;
+  $("#favorites-previous").disabled = favorites.offset <= 0;
+  $("#favorites-next").disabled = favorites.offset + favorites.limit >= (payload?.page?.total || 0);
+  const rows = payload?.tracks || [];
+  const head = $("#favorites-page-check");
+  head.disabled = busy || !complete || rows.length === 0;
+  head.checked = rows.length > 0 && rows.every((row) => favoriteIsPicked(row.track_id));
+  head.indeterminate = !head.checked && rows.some((row) => favoriteIsPicked(row.track_id));
+}
+
+function renderFavorites() {
+  renderFavoritesActions();
+  const payload = favorites.payload;
+  if (!payload) return;
+  const { identity, snapshot } = payload;
+  $("#favorites-identity").textContent = identity
+    ? `${identity.nickname} · UID ${identity.uid} · ${identity.browser} · ${identity.backend.toUpperCase()} 后端`
+    : "使用当前浏览器账号读取喜欢的音频。";
+  const other = payload.other_pending ? ` 另有 ${payload.other_pending} 条任务需要切换账号或后端恢复。` : "";
+  $("#favorites-message").textContent = payload.error || (snapshot
+    ? `${snapshot.complete ? "已读取" : "读取未完成"} ${snapshot.count}/${snapshot.total} 条 · ${new Date(snapshot.created_at).toLocaleString()}${snapshot.error ? ` · ${snapshot.error}` : ""}${other}`
+    : `点击「读取收藏」获取当前账号的喜欢列表。${other}`);
+  const rows = payload.tracks || [];
+  const total = payload.page?.total || 0;
+  $("#favorites-page-summary").textContent = total
+    ? `第 ${favorites.offset + 1}–${favorites.offset + rows.length} 条，共 ${total} 条`
+    : "共 0 条";
+  $("#favorites-empty").classList.toggle("is-hidden", rows.length > 0);
+  $("#favorites-empty h2").textContent = payload.error ? "暂时无法读取收藏" : snapshot?.complete ? "还没有喜欢的音频" : "读取你的喜欢";
+  $("#favorites-empty p").textContent = payload.error || (snapshot?.complete
+    ? "在喜马拉雅喜欢音频后，回来刷新收藏。" : "点击「读取收藏」，完成后可批量下载最高音质。");
+  const renderKey = JSON.stringify([rows, [...favorites.picked], [...favorites.excluded], favorites.all, snapshot?.complete, state.operation?.status === "running"]);
+  if (renderKey === favorites.renderKey) return;
+  favorites.renderKey = renderKey;
+  const labels = { pending: "待恢复", downloading: "下载中", done: "已完成", failed: "失败", missing: "文件缺失" };
+  const busy = state.operation?.status === "running";
+  const focusedId = document.activeElement?.dataset.favoriteId;
+  $("#favorites-list").innerHTML = rows.map((row) => {
+    const format = row.actual_format || "";
+    return `<tr>
+      <td><input class="cbx" type="checkbox" data-favorite-id="${escapeHtml(row.track_id)}" aria-label="选择 ${escapeHtml(row.title)}" ${favoriteIsPicked(row.track_id) ? "checked" : ""} ${busy || !snapshot?.complete ? "disabled" : ""}></td>
+      <td><strong>${escapeHtml(row.title)}</strong><span class="favorite-album">${escapeHtml(row.album_title || "未知专辑")} · ${escapeHtml(row.track_id)}</span></td>
+      <td><span>${labels[row.state] || "未下载"}</span>${row.last_error_msg ? `<span class="favorite-error">${escapeHtml(row.last_error_msg)}</span>` : ""}</td>
+      <td>${format ? `${escapeHtml(format)} · 码率未知` : "未知 · 下载时解析"}</td>
+    </tr>`;
+  }).join("");
+  if (focusedId) {
+    $(`#favorites-list [data-favorite-id="${CSS.escape(focusedId)}"]`)?.focus({ preventScroll: true });
+  }
+}
+
+function startFavoritesDownload(allTracks = false) {
+  const snapshot = favorites.payload?.snapshot;
+  if (!snapshot?.complete) return;
+  startOperation("/api/operations/favorites-download", {
+    snapshot_id: snapshot.id,
+    all_tracks: allTracks || favorites.all,
+    track_ids: allTracks || favorites.all ? [] : [...favorites.picked],
+    exclude_track_ids: !allTracks && favorites.all ? [...favorites.excluded] : [],
+  });
+}
+
+async function changeFavoritesPage(direction) {
+  favorites.offset = Math.max(0, favorites.offset + direction * favorites.limit);
+  if (await loadFavorites()) {
+    const list = $("#favorites-table-wrap");
+    list.focus({ preventScroll: true });
+    list.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
 }
 
 document.addEventListener("click", (event) => {
@@ -1472,6 +1634,19 @@ document.addEventListener("click", (event) => {
       headless: !$("#cookies-visible").checked,
     }),
     "inspect-storage": () => startOperation("/api/operations/inspect-storage"),
+    "favorites-refresh": () => startOperation("/api/operations/favorites-refresh"),
+    "favorites-resume": () => startOperation("/api/operations/favorites-resume"),
+    "favorites-download-all": () => startFavoritesDownload(true),
+    "favorites-download-picked": () => startFavoritesDownload(false),
+    "favorites-select-all": () => {
+      favorites.all = true;
+      favorites.picked.clear();
+      favorites.excluded.clear();
+      renderFavorites();
+    },
+    "favorites-clear": clearFavoriteSelection,
+    "favorites-previous": () => changeFavoritesPage(-1),
+    "favorites-next": () => changeFavoritesPage(1),
   };
   actions[action]?.();
 });
@@ -1547,6 +1722,17 @@ $("#task-list").addEventListener("change", (event) => {
 });
 
 $("#head-check").addEventListener("change", togglePagePick);
+
+$("#favorites-list").addEventListener("change", (event) => {
+  const box = event.target.closest("[data-favorite-id]");
+  if (!box) return;
+  pickFavorite(box.dataset.favoriteId, box.checked);
+  renderFavoritesActions();
+});
+$("#favorites-page-check").addEventListener("change", (event) => {
+  (favorites.payload?.tracks || []).forEach((row) => pickFavorite(row.track_id, event.target.checked));
+  renderFavorites();
+});
 
 $("#task-search").addEventListener("input", (event) => {
   state.search = event.target.value;

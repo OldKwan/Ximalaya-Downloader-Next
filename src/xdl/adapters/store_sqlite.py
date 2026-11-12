@@ -188,8 +188,47 @@ def _migrate_v3(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v4(conn: sqlite3.Connection) -> None:
+    # Rebuild the table to replace its original UNIQUE(track_id, quality).
+    # sqlite3's connection context does not start a transaction for DDL itself.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    old_columns = [r[1] for r in conn.execute("PRAGMA table_info(download_task)")]
+    sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='download_task'").fetchone()
+    schema = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='download_task'"
+    ).fetchone()[0]
+    conn.execute("ALTER TABLE download_task RENAME TO download_task_v3")
+    schema = schema.replace("UNIQUE(track_id, quality)",
+                            "scope TEXT NOT NULL DEFAULT '', "
+                            "actual_format TEXT NOT NULL DEFAULT '', "
+                            "UNIQUE(scope, track_id, quality)")
+    conn.execute(schema)
+    columns = ", ".join(old_columns)
+    conn.execute(f"INSERT INTO download_task ({columns}) SELECT {columns} FROM download_task_v3")
+    if sequence is not None:
+        conn.execute("UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='download_task'",
+                     (sequence[0],))
+    conn.execute("DROP TABLE download_task_v3")
+    conn.execute("CREATE INDEX idx_task_album ON download_task(album_id, state)")
+    conn.execute("CREATE INDEX idx_task_state_id ON download_task(state, id DESC)")
+    conn.execute("""CREATE TABLE favorites_snapshot(
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, uid TEXT NOT NULL,
+        nickname TEXT NOT NULL, browser TEXT NOT NULL, backend TEXT NOT NULL,
+        created_at TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
+        total INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT ''
+    )""")
+    conn.execute("""CREATE TABLE favorites_item(
+        snapshot_id TEXT NOT NULL REFERENCES favorites_snapshot(id),
+        track_id TEXT NOT NULL, title TEXT NOT NULL, album_id TEXT NOT NULL,
+        album_title TEXT NOT NULL, position INTEGER NOT NULL,
+        PRIMARY KEY(snapshot_id, track_id)
+    )""")
+    conn.execute("CREATE INDEX idx_favorites_identity ON favorites_snapshot(scope, browser, created_at)")
+
+
 _MIGRATIONS: list[Callable[[sqlite3.Connection], None]] = [
-    _migrate_v1, _migrate_v2, _migrate_v3,
+    _migrate_v1, _migrate_v2, _migrate_v3, _migrate_v4,
 ]
 
 
@@ -233,10 +272,11 @@ class SqliteTaskStore:
         with self._lock, self._conn:
             for task in tasks:
                 row = self._conn.execute(
-                    "SELECT * FROM download_task WHERE track_id=? AND quality=?",
-                    (task.track_id, task.quality),
+                    "SELECT * FROM download_task WHERE scope=? AND track_id=? AND quality=?",
+                    (task.scope, task.track_id, task.quality),
                 ).fetchone()
-                if row and row["state"] == TaskState.DONE.value:
+                if (row and row["state"] == TaskState.DONE.value
+                        and (not task.scope or os.path.isfile(row["target_path"]))):
                     ids.append(int(row["id"]))
                     continue
                 if row:
@@ -266,14 +306,15 @@ class SqliteTaskStore:
                           track_id, album_id, title, quality, album_index, state,
                           target_path, part_path, index_width, total_bytes, bytes_done,
                           attempts, last_error_code, last_error_msg, retryable,
-                          created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                          created_at, updated_at, scope, actual_format
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (task.track_id, task.album_id, task.title, task.quality,
                          task.album_index, TaskState.PENDING.value,
                          task.target_path, task.part_path, task.index_width,
                          task.total_bytes, task.bytes_done, task.attempts,
-                         task.last_error_code, task.last_error_msg, 0, now, now),
+                         task.last_error_code, task.last_error_msg, 0, now, now,
+                         task.scope, task.actual_format),
                     )
                     ids.append(int(cur.lastrowid))
         return self._tasks_by_ids(ids)
@@ -392,7 +433,7 @@ class SqliteTaskStore:
                        COUNT(*) AS pending_count
                 FROM download_task d
                 LEFT JOIN album_sync a ON a.album_id = d.album_id
-                WHERE d.album_id != '' AND d.state IN (?, ?)
+                WHERE d.scope = '' AND d.album_id != '' AND d.state IN (?, ?)
                 GROUP BY d.album_id, COALESCE(NULLIF(a.title, ''), d.album_id)
                 ORDER BY MIN(d.id)
                 """,
@@ -407,7 +448,7 @@ class SqliteTaskStore:
             rows = self._conn.execute(
                 """
                 SELECT * FROM download_task
-                WHERE album_id=? AND state=?
+                WHERE scope='' AND album_id=? AND state=?
                 ORDER BY album_index, id
                 """,
                 (album_id, TaskState.PENDING.value),
@@ -739,6 +780,8 @@ class SqliteTaskStore:
     def _row_to_task(self, row: sqlite3.Row) -> DownloadTask:
         return DownloadTask(
             id=int(row["id"]),
+            scope=str(row["scope"]),
+            actual_format=str(row["actual_format"]),
             track_id=str(row["track_id"]),
             album_id=str(row["album_id"]),
             title=str(row["title"]),
@@ -754,3 +797,110 @@ class SqliteTaskStore:
             last_error_code=str(row["last_error_code"]),
             last_error_msg=str(row["last_error_msg"]),
         )
+
+    @_wrap_sqlite_errors
+    def create_favorites_snapshot(self, snapshot_id, identity) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO favorites_snapshot
+                   (id, scope, uid, nickname, browser, backend, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (snapshot_id, identity.scope, identity.uid, identity.nickname,
+                 identity.browser, identity.backend, _now()),
+            )
+
+    @_wrap_sqlite_errors
+    def append_favorites(self, snapshot_id, tracks, total) -> None:
+        with self._lock, self._conn:
+            start = self._conn.execute(
+                "SELECT COUNT(*) FROM favorites_item WHERE snapshot_id=?", (snapshot_id,),
+            ).fetchone()[0]
+            for position, track in enumerate(tracks, start=start):
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO favorites_item VALUES (?, ?, ?, ?, ?, ?)",
+                    (snapshot_id, track.track_id, track.title, track.album_id,
+                     track.album_title, position),
+                )
+            self._conn.execute("UPDATE favorites_snapshot SET total=? WHERE id=?",
+                               (total, snapshot_id))
+
+    @_wrap_sqlite_errors
+    def finish_favorites_snapshot(self, snapshot_id, complete, error="") -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE favorites_snapshot SET complete=?, error=? WHERE id=?",
+                (int(complete), error, snapshot_id),
+            )
+
+    @_wrap_sqlite_errors
+    def favorites_snapshot(self, scope, browser, snapshot_id=None):
+        clause = "scope=? AND browser=?"
+        params = [scope, browser]
+        if snapshot_id is not None:
+            clause += " AND id=?"
+            params.append(snapshot_id)
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT * FROM favorites_snapshot WHERE {clause} ORDER BY created_at DESC LIMIT 1",
+                params,
+            ).fetchone()
+            if row is None:
+                return None
+            result = dict(row)
+            result["complete"] = bool(result["complete"])
+            result["count"] = self._conn.execute(
+                "SELECT COUNT(*) FROM favorites_item WHERE snapshot_id=?", (row["id"],),
+            ).fetchone()[0]
+        return result
+
+    @_wrap_sqlite_errors
+    def favorites_items(self, snapshot_id, *, limit=None, offset=0) -> list[dict]:
+        sql = """SELECT f.*, d.state, d.id AS task_id, d.actual_format,
+                        d.last_error_msg, d.target_path
+                 FROM favorites_item f
+                 JOIN favorites_snapshot s ON s.id=f.snapshot_id
+                 LEFT JOIN download_task d ON d.scope=s.scope
+                      AND d.track_id=f.track_id AND d.quality='high'
+                 WHERE f.snapshot_id=? ORDER BY f.position"""
+        params = [snapshot_id]
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend([max(1, min(200, limit)), max(0, offset)])
+        with self._lock:
+            return [dict(row) for row in self._conn.execute(sql, params).fetchall()]
+
+    @_wrap_sqlite_errors
+    def favorites_tasks(self, scope, *, resumable=False) -> list[DownloadTask]:
+        clause = "scope=?"
+        if resumable:
+            clause += " AND (state IN ('pending', 'downloading', 'done') OR (state='failed' AND (retryable=1 OR last_error_code='auth')))"
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM download_task WHERE {clause} ORDER BY id", (scope,),
+            ).fetchall()
+        tasks = [self._row_to_task(row) for row in rows]
+        if resumable:
+            tasks = [task for task in tasks if task.state is not TaskState.DONE
+                     or not os.path.isfile(task.target_path)]
+        return tasks
+
+    @_wrap_sqlite_errors
+    def other_favorites_pending(self, scope) -> int:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT state, target_path FROM download_task
+                   WHERE scope LIKE 'favorites:%' AND scope != ?""", (scope,),
+            ).fetchall()
+        return sum(row["state"] != "done" or not os.path.isfile(row["target_path"])
+                   for row in rows)
+
+    @_wrap_sqlite_errors
+    def save_resolution(self, task_id, target_path, actual_format, total_bytes=0) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """UPDATE download_task SET target_path=?, part_path=?, actual_format=?,
+                   total_bytes=CASE WHEN ? > 0 THEN ? ELSE total_bytes END,
+                   updated_at=? WHERE id=?""",
+                (target_path, target_path + ".part", actual_format,
+                 total_bytes, total_bytes, _now(), task_id),
+            )

@@ -13,22 +13,23 @@ import threading
 from collections.abc import Callable
 
 from ..domain import Quality, TaskState, parse_range, parse_track_id
-from ..errors import XdlError
+from ..errors import XdlError, AuthError, ConfigError
 from ..ports import (SynchronouslyClosableSource, TaskDeleteResult,
                      TaskQueryResult, TaskSelectionSummary)
 from ..settings import Settings
 from .usecases import (DownloadTrackUseCase, DownloadAlbumUseCase, AlbumResult,
-                       ResumeUseCase, RetryPolicy, RiskRecoveryPolicy)
+                       ResumeUseCase, RetryPolicy, RiskRecoveryPolicy, _get_track)
 
 
 class Facade:
     def __init__(self, source, sink, settings: Settings, store=None,
-                 store_factory: Callable[[], object] | None = None):
+                 store_factory: Callable[[], object] | None = None, favorites_reader=None):
         self._source = source
         self._sink = sink
         self._settings = settings
         self._store = store
         self._store_factory = store_factory
+        self._favorites_reader = favorites_reader
 
     @classmethod
     def from_config(cls, settings: Settings | None = None) -> "Facade":
@@ -149,7 +150,88 @@ class Facade:
     def resume(self, reporter=None,
                cancel: threading.Event | None = None) -> list[AlbumResult]:
         """继续任务库中未完成的专辑下载。`cancel` 供外部触发优雅停止。"""
-        return asyncio.run(self._resume(reporter, cancel))
+        results = asyncio.run(self._resume(reporter, cancel))
+        if (self._favorites_reader is not None
+                and not (cancel is not None and cancel.is_set())
+                and not any(result.risk_control or result.stopped for result in results)
+                and self._task_store().other_favorites_pending("") > 0):
+            try:
+                identity, tasks = self._favorites_service().prepare_resume()
+            except (AuthError, ConfigError) as exc:
+                if reporter:
+                    reporter.note(f"收藏任务需要对应的浏览器登录态后恢复：{exc}")
+            else:
+                other = self._task_store().other_favorites_pending(identity.scope)
+                if other and reporter:
+                    reporter.note(f"另有 {other} 条收藏任务需要切换到对应账号与后端恢复。")
+                if tasks:
+                    results.append(asyncio.run(self._download_favorites(identity, tasks, reporter, cancel)))
+        return results
+
+    def _favorites_service(self):
+        from .favorites import FavoritesService
+        if self._favorites_reader is None:
+            raise ConfigError("当前音源未配置浏览器收藏读取能力。")
+        store = self._task_store()
+        if store is None:
+            raise ConfigError("收藏下载需要可写的任务数据库。")
+        return FavoritesService(self._favorites_reader, store)
+
+    def favorites(self, *, limit=100, offset=0):
+        return self._favorites_service().query(limit=limit, offset=offset)
+
+    def refresh_favorites(self, reporter=None, cancel=None):
+        return asyncio.run(self._favorites_service().refresh(reporter, cancel))
+
+    def prepare_favorites(self, snapshot_id, *, all_tracks=False,
+                          track_ids=None, exclude_track_ids=None):
+        return self._favorites_service().prepare(
+            snapshot_id, all_tracks=all_tracks, track_ids=track_ids,
+            exclude_track_ids=exclude_track_ids,
+        )
+
+    def download_favorites(self, snapshot_id=None, *, all_tracks=False,
+                           track_ids=None, exclude_track_ids=None, prepared=None,
+                           reporter=None, cancel=None):
+        identity, tasks = prepared or self.prepare_favorites(
+            snapshot_id, all_tracks=all_tracks, track_ids=track_ids,
+            exclude_track_ids=exclude_track_ids,
+        )
+        return asyncio.run(self._download_favorites(identity, tasks, reporter, cancel))
+
+    def resume_favorites(self, reporter=None, cancel=None):
+        identity, tasks = self._favorites_service().prepare_resume()
+        return asyncio.run(self._download_favorites(identity, tasks, reporter, cancel))
+
+    async def _download_favorites(self, identity, tasks, reporter, cancel):
+        from .favorites import DownloadFavoritesUseCase
+        from ..errors import LoginRequiredError
+        current = await asyncio.to_thread(self._favorites_reader.identity, refresh=True)
+        if current.scope != identity.scope or current.browser != identity.browser:
+            raise LoginRequiredError("当前账号或后端与收藏任务不匹配，请切换后恢复。")
+        from ..ports.ports import BrowserSessionSource
+        if isinstance(self._source, BrowserSessionSource):
+            self._source.use_browser_cookies(self._favorites_reader.session_cookies())
+        stop_event = asyncio.Event()
+        cancel_event = threading.Event()
+        cleanup = self._install_sigint_handler(stop_event, cancel_event)
+        watcher = self._watch_external_cancel(cancel, stop_event, cancel_event)
+        usecase = DownloadFavoritesUseCase(
+            self._source, self._sink, self._settings.download_dir,
+            concurrency=self._settings.max_concurrency, retry=self._retry_policy(),
+            store=self._task_store(), stop_event=stop_event, cancel_event=cancel_event,
+            risk_recovery=self._risk_recovery_policy(), identity=identity,
+            reader=self._favorites_reader,
+        )
+        try:
+            await self._source.open()
+            try:
+                return await usecase.execute_tasks(tasks, reporter)
+            finally:
+                await self._source.close()
+        finally:
+            self._cancel_task(watcher)
+            cleanup()
 
     def all_tasks(self):
         """只读：返回任务库中的全部任务（供外部界面渲染）。无任务库时返回 []。"""
@@ -314,7 +396,7 @@ class Facade:
         track_id = parse_track_id(target)
         await self._source.open()
         try:
-            track = await self._source.get_track(track_id)
+            track = await _get_track(self._source, track_id, Quality.HIGH)
         finally:
             await self._source.close()
         formats = [

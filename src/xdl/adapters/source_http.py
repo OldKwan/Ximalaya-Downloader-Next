@@ -23,7 +23,7 @@ except ImportError:
     _HAS_CURL_CFFI = False
 
 from ..config import platform, sign as sign_conf
-from ..domain import Album, PlayUrl, Track
+from ..domain import Album, PlayUrl, Track, Quality
 from ..errors import (ApiError, AuthError, ConfigError, NetworkError,
                       RiskControlError, SignError)
 from ..ports import Decoder, SignProvider
@@ -38,6 +38,7 @@ from .sign.extractor import (compare_device_identities, count_device_cookies,
                              summarize_identity_diff)
 from .sign.py_sign import user_agent_from_device_info
 from ._album_list import fetch_album as _fetch_album_list
+from ._quality import discover_highest_level
 
 # 与 ChromeSource 的风控判定保持一致：3005 是复用码，仅在 msg 含"系统繁忙"时
 # 视为风控；否则按权限/鉴权处理。
@@ -177,6 +178,10 @@ class HttpSource:
         self._rotate_lock = asyncio.Lock()
 
     # ---- Source 端口：会话生命周期 ----
+    def use_browser_cookies(self, cookies: list[dict]) -> None:
+        self._require_login_cookie(cookies)
+        self._install_cookies(cookies, strip_device=self._experiment_strip_cookies)
+
     async def open(self) -> None:
         if not self._cookies:
             await self._load_cookies()
@@ -272,7 +277,18 @@ class HttpSource:
         return platform.UA
 
     # ---- Source 端口：单曲 ----
-    async def get_track(self, track_id: str) -> Track:
+    async def get_track_for_quality(self, track_id: str, quality: Quality) -> Track:
+        if quality is not Quality.HIGH:
+            return await self.get_track(track_id)
+        if self._authenticated is None:
+            raise NetworkError("会话未打开，请先 await open()。")
+        headers = {"Cookie": self._cookie_header, "Referer": platform.SOUND_URL.format(track_id=track_id)}
+        if not self._impersonate:
+            headers["User-Agent"] = self._fallback_user_agent()
+        level = await asyncio.to_thread(discover_highest_level, self._http_get, track_id, headers)
+        return await self.get_track(track_id, quality_level=level)
+
+    async def get_track(self, track_id: str, *, quality_level: int = sign_conf.BASE_INFO_QUALITY_LEVEL) -> Track:
         # open() 后 _authenticated 必为 True/False；None 表示尚未加载会话。
         # 不能用 `not self._cookies`：匿名态剥离设备 Cookie 后列表可能为空。
         if self._authenticated is None:
@@ -282,7 +298,7 @@ class HttpSource:
         while True:
             request_generation = self._device_rotations
             try:
-                track = await self._get_track_once(track_id)
+                track = await self._get_track_once(track_id, quality_level=quality_level)
                 if (self._rotate_awaiting_success
                         and request_generation == self._pending_device_generation):
                     await self._mark_post_rotate_success()
@@ -301,7 +317,7 @@ class HttpSource:
                     raise
                 # 换身成功：用新 device_info / Cookie 重试当前曲目。
 
-    async def _get_track_once(self, track_id: str) -> Track:
+    async def _get_track_once(self, track_id: str, *, quality_level: int = sign_conf.BASE_INFO_QUALITY_LEVEL) -> Track:
         started = time.perf_counter()
         started_at = datetime.now(timezone.utc).isoformat()
         self._request_index += 1
@@ -341,7 +357,7 @@ class HttpSource:
             params = {
                 "device": sign_conf.BASE_INFO_DEVICE,
                 "trackId": str(track_id),
-                "trackQualityLevel": str(sign_conf.BASE_INFO_QUALITY_LEVEL),
+                "trackQualityLevel": str(quality_level),
             }
             try:
                 resp = await asyncio.to_thread(
@@ -397,6 +413,7 @@ class HttpSource:
                     type=item.get("type", ""),
                     url=self._decoder.decode(enc),
                     file_size=int(item.get("fileSize", 0) or 0),
+                    quality_level=item.get("qualityLevel"),
                 ))
             self._record(track_id, started, "success", None, None,
                          observed_in_flight, started_at, request_index)

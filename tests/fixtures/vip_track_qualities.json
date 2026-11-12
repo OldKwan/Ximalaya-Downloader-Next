@@ -1,0 +1,10 @@
+{
+  "ret": 0,
+  "data": {
+    "trackQualities": [
+      {"qualityLevel": 2, "qualityName": "超高音质", "fileSize": 1545465, "bitRate": "96kbps", "canChoose": true, "needVip": true},
+      {"qualityLevel": 1, "qualityName": "高清音质", "fileSize": 1021536, "bitRate": "48kbps", "canChoose": true, "needVip": false},
+      {"qualityLevel": 0, "qualityName": "标准音质", "fileSize": 510895, "bitRate": "24kbps", "canChoose": true, "needVip": false}
+    ]
+  }
+}

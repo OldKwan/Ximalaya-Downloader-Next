@@ -36,6 +36,7 @@ KEY = "m9ZtRrz:qujT8@da"
 # `/revision/track/v1/baseInfo` 会被网关直接 404，返回 HTML 而不是 JSON。
 BASE_INFO_URL = "https://www.ximalaya.com/mobile-playpage/track/v3/baseInfo/{ts}"
 BASE_INFO_DEVICE = "www2"
+# 常规档位；high 会先读取 track/quality，再请求账号可选的最高档。
 BASE_INFO_QUALITY_LEVEL = 1
 
 # 设备指纹上报服务端点。`r` 参数为随机 uuid，服务端据此关联上报与下发。
