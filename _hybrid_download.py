@@ -42,7 +42,19 @@ def get_proxies():
         ps += [x.strip() for x in t.split() if x.strip().startswith("http://")]
     except Exception:
         pass
-    return list(dict.fromkeys(ps))
+    ps = list(dict.fromkeys(ps))
+    # 关键：并发快速验证，只保留当前可用代理。
+    # 未筛选时 125 个候选多数失效，fetch_baseinfo 命中率极低。
+    def check(p):
+        try:
+            r = requests.get("https://www.ximalaya.com/revision/time",
+                             proxies={"http": p, "https": p}, timeout=12)
+            return p if r.status_code == 200 else None
+        except Exception:
+            return None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=30) as ex:
+        good = [p for p in ex.map(check, ps[:140]) if p]
+    return good
 
 
 def fetch_baseinfo(sig, tid, proxies, quality_level=1):
@@ -55,7 +67,7 @@ def fetch_baseinfo(sig, tid, proxies, quality_level=1):
     def attempt(px):
         try:
             r = requests.get(url, params=params, headers=headers,
-                             proxies={"http": px, "https": px}, timeout=20)
+                             proxies={"http": px, "https": px}, timeout=15)
             d = r.json()
             pl = (d.get("trackInfo") or {}).get("playUrlList") or []
             if d.get("ret") == 0 and pl:
@@ -64,7 +76,7 @@ def fetch_baseinfo(sig, tid, proxies, quality_level=1):
             pass
         return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(proxies), 20)) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(proxies), 25)) as ex:
         for result in ex.map(attempt, proxies):
             if result:
                 return result
