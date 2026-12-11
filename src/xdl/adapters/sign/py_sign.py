@@ -412,9 +412,11 @@ class PySignProvider:
             "Host": sign_conf.HDAA_HOST,
         }
         try:
+            # hdaa 上报域名直连即可（实测 ~1s），走大陆代理反而超时 40s。
+            # 显式禁用代理，避免批量下载时代理拖垮签名这一步。
             resp = requests.post(
                 url, data=body, headers=headers,
-                timeout=self._http_timeout,
+                timeout=self._http_timeout, proxies={"http": None, "https": None},
             )
             resp.raise_for_status()
         except requests.RequestException as e:
