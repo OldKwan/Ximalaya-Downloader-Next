@@ -5,9 +5,10 @@ from dataclasses import replace
 
 import pytest
 
+from xdl.application.anchor import AnchorResult
 from xdl.application.usecases import AlbumResult
-from xdl.domain import DownloadTask, TaskState
-from xdl.errors import CancelledByUser
+from xdl.domain import (Anchor, AnchorAlbum, DownloadTask, TaskState)
+from xdl.errors import CancelledByUser, XdlError
 from xdl.frontends.web_runtime import (OperationBusyError,
                                        WebRuntime)
 from xdl.ports import (TaskDeleteResult, TaskQueryResult,
@@ -115,6 +116,18 @@ class FakeFacade:
     def download_album(self, target, quality=None, range_=None,
                        reporter=None, cancel=None):
         return AlbumResult("测试专辑", downloaded=["a.mp3"])
+
+    def anchor_albums(self, target, reporter=None, cancel=None):
+        if getattr(self, "anchor_error", None):
+            raise self.anchor_error
+        return Anchor(uid="47841410", title="读首诗再睡觉", total=1,
+                      albums=[AnchorAlbum("1001", "专辑一", 3)])
+
+    def download_anchor(self, target, quality=None, reporter=None,
+                        cancel=None, *, anchor=None):
+        self.anchor_quality = quality
+        return AnchorResult("读首诗再睡觉",
+                            albums=[AlbumResult("专辑一", downloaded=["a.mp3"])])
 
     def resume(self, reporter=None, cancel=None):
         return [AlbumResult("测试专辑", skipped=["a.mp3"])]
@@ -463,3 +476,43 @@ def test_runtime_requeue_tasks_counts_changes(tmp_path):
     payload = runtime.requeue_tasks([1, 2])
 
     assert payload["requeued"] == 1     # 只有 failed 那条被放回队列
+
+
+def test_runtime_anchor_snapshot_serializes_and_swallows_errors(tmp_path):
+    runtime = WebRuntime(_settings(tmp_path), facade=FakeFacade(),
+                         persist_settings=False)
+
+    ok = runtime.anchor_snapshot("47841410")
+    assert (ok["uid"], ok["title"], ok["total"]) == (
+        "47841410", "读首诗再睡觉", 1)
+    assert ok["albums"][0] == {
+        "album_id": "1001", "title": "专辑一", "track_count": 3,
+        "is_paid": False,
+    }
+    assert "error" not in ok
+
+    # 读取失败也返回可渲染结构，不让页面整块报错
+    runtime._facade.anchor_error = XdlError("清单读取失败")
+    failed = runtime.anchor_snapshot("47841410")
+    assert failed["albums"] == []
+    assert failed["error"] == "清单读取失败"
+    assert "category" in failed
+
+
+def test_runtime_anchor_operations_serialize_result_and_validate(tmp_path):
+    facade = FakeFacade()
+    runtime = WebRuntime(_settings(tmp_path), facade=facade,
+                         persist_settings=False)
+
+    with pytest.raises(ValueError):
+        runtime.start_anchor_refresh("   ")
+    with pytest.raises(ValueError):
+        runtime.start_anchor_download("47841410", quality="ultra")
+
+    started = runtime.start_anchor_download("47841410", quality="high")
+    assert started["kind"] == "anchor_download"
+    finished = runtime.wait()
+    assert finished["status"] == "succeeded"
+    assert finished["result"]["anchor_title"] == "读首诗再睡觉"
+    assert finished["result"]["downloaded"] == 1
+    assert facade.anchor_quality == "high"

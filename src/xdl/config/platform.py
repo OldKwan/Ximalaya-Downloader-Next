@@ -19,6 +19,13 @@ ALBUM_URL = BASE + "/album/{album_id}"
 TRACKS_LIST_URL = BASE + "/revision/album/getTracksList"
 TRACKS_PAGE_SIZE = 30   # 接口固定每页 30 条（传 pageSize 无效）
 
+# 主播发布专辑列表接口（2026-12-11 实测）：免签名、可匿名访问。
+# 返回 data.pubPageInfo.totalCount 与 data.pubPageInfo.pubInfoList（一次取全，
+# 每项含 id/title/trackCount/albumUrl/isPaid）。只列主播「发布」的专辑，
+# 不含页面上混入的推荐位——这正是「全部 N 张专辑」的权威来源。
+ANCHOR_USER_URL = BASE + "/revision/user"
+ANCHOR_USER_BASIC_URL = BASE + "/revision/user/basic"
+
 # ---- PC 桌面端接口 ----
 # - play/v1/show：曲目列表，num 为 1 基页码，hasMore 控制翻页。
 # - play/v1/audio：播放权限校验，返回 canPlay/isPaid/hasBuy。

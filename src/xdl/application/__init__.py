@@ -4,8 +4,10 @@ from .diagnostics import (extract_device_identity, generate_signatures,
                           login_cache_status, refresh_login_cookies)
 from .usecases import (DownloadTrackUseCase, DownloadAlbumUseCase, AlbumResult,
                        ResumeUseCase, RetryPolicy)
+from .anchor import AnchorService, DownloadAnchorUseCase, AnchorResult
 
 __all__ = ["Facade", "DownloadTrackUseCase", "DownloadAlbumUseCase",
            "ResumeUseCase", "AlbumResult", "RetryPolicy",
+           "AnchorService", "DownloadAnchorUseCase", "AnchorResult",
            "extract_device_identity", "generate_signatures",
            "login_cache_status", "refresh_login_cookies"]

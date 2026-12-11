@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 
 from ..application import Facade
@@ -136,6 +137,34 @@ def _cmd_album(app: Facade, args) -> int:
     return 1 if result.failed or getattr(result, "risk_control", None) else 0
 
 
+def _cmd_anchor(app: Facade, args) -> int:
+    """主播批次：默认下载名下全部专辑；--list 仅核对专辑清单。"""
+    if args.list:
+        anchor = app.anchor_albums(args.target)
+        # 主播名/专辑标题是平台数据，Windows GBK 控制台遇到 emoji 等字符会抛
+        # UnicodeEncodeError；与下载摘要一样统一走安全打印。
+        ConsoleProgress._safe_print(f"主播: {anchor.title}  (uid: {anchor.uid})")
+        ConsoleProgress._safe_print("")
+        ConsoleProgress._safe_print(
+            f"{'序号':>4s}  {'专辑ID':>12s}  {'集数':>6s}  {'付费':>4s}  标题"
+        )
+        for i, album in enumerate(anchor.albums, 1):
+            paid = "是" if album.is_paid else "否"
+            ConsoleProgress._safe_print(
+                f"{i:4d}  {album.album_id:>12s}  {album.track_count:6d}  "
+                f"{paid:>4s}  {album.title}"
+            )
+        ConsoleProgress._safe_print("")
+        ConsoleProgress._safe_print(f"共 {len(anchor.albums)} 张专辑")
+        return 0
+    result = app.download_anchor(args.target, quality=args.quality,
+                                 reporter=ConsoleProgress())
+    # 失败明细含 ✗ 等字符，沿用 ConsoleProgress 的安全打印避免 GBK 编码中断。
+    ConsoleProgress._safe_print(result.summary_text())
+    return 1 if (result.failed_albums or result.failed_tracks
+                 or result.stopped) else 0
+
+
 def _cmd_resume(app: Facade, args) -> int:
     results = app.resume(reporter=ConsoleProgress())
     if not results:
@@ -245,6 +274,16 @@ def build_parser() -> argparse.ArgumentParser:
              "APK 后端受保护解析保持串行）",
     )
     parser.add_argument(
+        "--resolve-rate", type=float, metavar="QPS",
+        help="解析请求速率上限（默认 2 次/秒；0=禁用，退回纯随机抖动）。"
+             "降低此值可缓解平台频率限制，代价是批量下载更慢。",
+    )
+    parser.add_argument(
+        "--anchor-cooldown", type=float, metavar="SEC", nargs=2,
+        dest="anchor_cooldown",
+        help="主播批次中专辑之间的随机冷却区间，两个数字（秒），默认 5 15。",
+    )
+    parser.add_argument(
         "--experiment-rotate-device",
         action="store_true",
         help="[实验] 命中风控后用浏览器刷新设备指纹并重试（默认关闭；不保证有效）",
@@ -301,7 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(
         dest="command", required=True,
-        metavar="{web,login,logout,track,album,resume,gen-sign,risk-report}",
+        metavar="{web,login,logout,track,album,anchor,resume,gen-sign,risk-report}",
     )
 
     p_web = sub.add_parser("web", help="启动本地 WebUI")
@@ -326,6 +365,17 @@ def build_parser() -> argparse.ArgumentParser:
                          help="音质（默认 standard，缺失时自动回退）")
     p_album.add_argument("--range", dest="range", metavar="区间",
                          help="下载区间，按专辑内序号：1-20 / 5- / -10 / 7（默认全部）")
+
+    p_anchor = sub.add_parser("anchor", help="批次下载主播名下全部专辑")
+    p_anchor.add_argument(
+        "target",
+        help="主播主页链接（如 https://www.ximalaya.com/zhubo/47841410）或纯数字 uid",
+    )
+    p_anchor.add_argument("--quality", choices=["high", "standard", "low"],
+                          default="high", help="音质（默认 high，最高音质）")
+    p_anchor.add_argument("-L", "--list", action="store_true",
+                          help="仅列出主播的全部专辑，不下载")
+
     sub.add_parser("resume", help="继续上次未完成的下载")
 
     # 常用诊断：保留在一级帮助中。
@@ -380,6 +430,21 @@ def main(argv: list[str] | None = None) -> int:
         settings.source_backend = args.source_backend
     if args.concurrency is not None:
         settings.max_concurrency = args.concurrency
+    if getattr(args, "resolve_rate", None) is not None:
+        if (not math.isfinite(args.resolve_rate)
+                or not 0 <= args.resolve_rate <= 100):
+            parser.error("--resolve-rate 必须是 0 到 100 之间的有限数字")
+        settings.resolve_rate_limit = args.resolve_rate
+    if getattr(args, "anchor_cooldown", None) is not None:
+        lo, hi = args.anchor_cooldown
+        if (not math.isfinite(lo) or not math.isfinite(hi)
+                or lo < 0 or hi > 3600 or hi < lo):
+            parser.error(
+                "--anchor-cooldown 需要两个有限非负数（最大 3600 秒），"
+                "且前者不大于后者"
+            )
+        settings.anchor_album_cooldown_min = lo
+        settings.anchor_album_cooldown_max = hi
     if getattr(args, "experiment_rotate_device", False):
         settings.experiment_rotate_device_on_risk = True
     if getattr(args, "experiment_risk_cooldown", None) is not None:
@@ -408,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
         "logout": _cmd_logout,
         "track": _cmd_track,
         "album": _cmd_album,
+        "anchor": _cmd_anchor,
         "resume": _cmd_resume,
         "risk-report": _cmd_risk_report,
         "inspect": _cmd_inspect,
@@ -418,8 +484,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         # 本地诊断命令不需要装配下载器，避免无谓初始化 Chrome/任务库/HTTP 后端。
         app = (Facade.from_config(settings)
-               if args.command in {"login", "logout", "track", "album", "resume",
-                                   "inspect"}
+               if args.command in {"login", "logout", "track", "album", "anchor",
+                                   "resume", "inspect"}
                else None)
         return handlers[args.command](app, args)
     except CancelledByUser as e:

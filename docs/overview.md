@@ -47,9 +47,23 @@ WebUI / CLI / Python API
 
 下载阶段命中新鲜 Cookie 缓存时不会启动浏览器；缓存失效时会短暂打开专用 Profile 读取已持久化 Cookie，但不会用 CDP 获取播放信息。专辑清单走公开、免签的非 v1 接口；逐集播放信息才使用登录 Cookie 和 `xm-sign`。
 
+### 主播批次下载
+
+`xdl anchor <主播URL>`（接受 `/zhubo/<uid>` 链接或纯数字 uid）通过公开的 `/revision/user` 接口一次取回主播发布的全部专辑及权威总数，再逐张复用上面的专辑下载流程：
+
+```text
+主播链接 → parse_anchor_id → AnchorService.refresh（清单不完整则报错）
+  → DownloadAnchorUseCase
+      → 逐张专辑调用 DownloadAlbumUseCase（共用 source 会话与任务库）
+      → 单张失败记入 failed_albums，继续下一张
+      → 汇总下载/跳过/失败数，落盘到 downloads/<主播名>/<专辑名>/
+```
+
+`--list` 只抓取并打印清单不下载；CLI 与 Python API（`app.download_anchor`）不传音质时都默认 `high`。停止批次（Ctrl-C 或 WebUI「停止」）会以 `stopped` 标记正常返回并保留已完成专辑的进度，之后用 `xdl resume` 续传。此功能同样只下载账号有权访问的音频，不破解付费内容——无权播放的曲目按单曲失败处理并出现在汇总里。
+
 ## 已实现能力
 
-- 单曲、整张专辑和区间下载。
+- 单曲、整张专辑、主播批次和区间下载。
 - `high`、`standard`、`low` 音质选择与缺失回退。
 - 文件存在跳过、`.part` 字节级续传、SQLite 任务级恢复。
 - `Ctrl-C` 触发优雅停止。
@@ -82,9 +96,10 @@ WebUI / CLI / Python API
 src/xdl/
 ├─ domain/               领域模型、音质、区间与命名规则
 ├─ ports/                Source、SignProvider、Decoder、Sink、Store 等协议
-├─ application/          Facade、下载/恢复用例与重试调度
+├─ application/          Facade、下载/恢复用例与重试调度、主播批次用例
 ├─ adapters/
 │  ├─ sign/              xm-sign、Cookie 与设备信息适配器
+│  ├─ anchor_albums.py   主播发布专辑列表（公开 /revision/user 接口）
 │  ├─ apk/               APK 协议：客户端、纯 Python native 算法、身份状态
 │  ├─ source_http.py     默认 HTTP 音源
 │  ├─ source_pc.py       PC 桌面端音源

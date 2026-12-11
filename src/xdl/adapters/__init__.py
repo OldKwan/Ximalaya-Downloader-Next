@@ -8,10 +8,11 @@ from .source_pc import PcHttpSource
 from .sign import PySignProvider
 from .apk import ApkClient, ApkNativeBridge, ApkSource, ApkStateStore
 from .apk_sink import ApkMediaSink
+from .anchor_albums import HttpAnchorAlbumsReader
 
 __all__ = [
     "Www2Decoder", "FileSink", "SqliteTaskStore",
     "ChromeSource", "HttpSource", "PcHttpSource", "PySignProvider",
     "ApkClient", "ApkNativeBridge", "ApkSource", "ApkStateStore",
-    "ApkMediaSink",
+    "ApkMediaSink", "HttpAnchorAlbumsReader",
 ]

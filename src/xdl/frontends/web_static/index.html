@@ -30,6 +30,10 @@
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.7l-1.1-1.1a5.5 5.5 0 0 0-7.8 7.8L12 21l8.8-8.6a5.5 5.5 0 0 0 0-7.8Z"/></svg>
           <span>我的喜欢</span>
         </button>
+        <button class="nav-item" type="button" data-view="anchor" aria-label="主播批次下载">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>
+          <span>主播批次</span>
+        </button>
         <button class="nav-item" type="button" data-view="diagnostics">
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 18V9m5 9V5m5 13v-6m5 6V3"/></svg>
           <span>风控与诊断</span>
@@ -260,6 +264,43 @@
         </nav>
       </section>
 
+      <section class="view-panel" id="view-anchor" data-view-panel="anchor">
+        <div class="page-heading">
+          <div>
+            <p class="eyebrow">ANCHOR BATCH</p>
+            <h1>主播批次下载</h1>
+            <p class="page-description" id="anchor-identity">读取主播主页下发布的全部专辑，逐张复用专辑下载引擎。</p>
+          </div>
+        </div>
+
+        <div class="action-list">
+          <div class="action-row">
+            <div class="action-copy">
+              <h3>主播链接或 UID</h3>
+              <p>支持主播主页链接（/zhubo/…）或纯数字 UID；先核对清单再下载。</p>
+            </div>
+            <input id="anchor-target" autocomplete="off" placeholder="粘贴主播主页链接或 UID">
+            <button class="button secondary" id="anchor-refresh" type="button" data-action="anchor-refresh">读取专辑</button>
+          </div>
+        </div>
+
+        <p id="anchor-message" class="page-description" role="status" aria-live="polite">输入主播链接并点击「读取专辑」查看清单。</p>
+        <div class="favorites-actions">
+          <span class="bulk-spacer"></span>
+          <button class="button primary" id="anchor-download" type="button" data-action="anchor-download">全部下载最高音质</button>
+        </div>
+        <div class="favorites-table-wrap" id="anchor-table-wrap" aria-busy="false"
+             role="region" aria-label="主播专辑" tabindex="-1">
+          <table class="favorites-table">
+            <thead><tr>
+              <th>#</th><th>专辑</th><th>集数</th><th>类型</th>
+            </tr></thead>
+            <tbody id="anchor-table"></tbody>
+          </table>
+          <div class="empty-state" id="anchor-empty"><h2>读取主播专辑</h2><p>粘贴主播主页链接或 UID，先核对清单再批量下载。</p></div>
+        </div>
+      </section>
+
       <section class="view-panel" id="view-diagnostics" data-view-panel="diagnostics">
         <div class="page-heading">
           <div>
@@ -383,6 +424,10 @@
                 <select name="source_backend"><option value="http">HTTP</option><option value="pc">PC 桌面端（推荐）</option><option value="chrome">浏览器 CDP（兼容，跟随浏览器设置）</option><option value="apk">Android APK 协议</option></select>
               </label>
               <label class="field-row"><span>异步并发数<br><small>下载并发生效；APK 后端解析保持串行</small></span><input name="max_concurrency" type="number" min="1" max="16" required></label>
+              <label class="field-row"><span>解析速率上限（次/秒）<br><small>默认 2；0=禁用节流。越低越安全但越慢</small></span><input name="resolve_rate_limit" type="number" min="0" max="100" step="0.1"></label>
+              <label class="field-row"><span>专辑间冷却（秒）<br><small>主播批次：最小值与最大值，两张之间随机停顿</small></span>
+                <span class="field-pair"><input name="anchor_album_cooldown_min" type="number" min="0" max="3600" step="0.5" aria-label="冷却最小值"> — <input name="anchor_album_cooldown_max" type="number" min="0" max="3600" step="0.5" aria-label="冷却最大值"></span>
+              </label>
             </div>
           </section>
 
@@ -398,6 +443,7 @@
               <label class="field-row"><span>退避基数（秒）</span><input name="retry_backoff_base" type="number" min="0" step="0.1"></label>
               <label class="field-row"><span>风控冷却（秒）</span><input name="cooldown" type="number" min="0" step="0.1"></label>
               <label class="field-row"><span>失败收尾轮数</span><input name="global_retry_rounds" type="number" min="0"></label>
+              <label class="field-row"><span>解析抖动上限（秒）<br><small>叠加在节流间隔上的随机量</small></span><input name="resolve_jitter" type="number" min="0" max="60" step="0.1"></label>
             </div>
           </section>
 

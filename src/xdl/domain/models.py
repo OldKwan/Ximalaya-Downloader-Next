@@ -169,9 +169,33 @@ class Album:
                 if t.index >= lo and (hi is None or t.index <= hi)]
 
 
+@dataclass
+class AnchorAlbum:
+    """主播名下的一张专辑（列表条目，不含曲目）。"""
+    album_id: str
+    title: str
+    track_count: int = 0
+    is_paid: bool = False
+    index: int = 0
+
+
+@dataclass
+class Anchor:
+    """主播及其发布的专辑清单。"""
+    uid: str
+    title: str
+    albums: list[AnchorAlbum] = field(default_factory=list)
+    total: int = 0
+
+    @property
+    def is_complete(self) -> bool:
+        return self.total <= 0 or len(self.albums) >= self.total
+
+
 # 输入解析：从链接或纯数字中提取 ID（放在领域层，保证各前端一致）
 _SOUND_RE = re.compile(r"/sound/(\d+)")
 _ALBUM_RE = re.compile(r"/album/(\d+)")
+_ANCHOR_RE = re.compile(r"/zhubo/(\d+)")
 # 末尾数字（允许其后跟查询串），用于 .../sound 之外的链接形态
 _TAIL_RE = re.compile(r"(\d+)(?:\?|$)")
 _NUM_RE = re.compile(r"\d+")
@@ -201,6 +225,21 @@ def parse_album_id(raw: str) -> str:
     if nums:
         return nums[-1]
     raise ValueError(f"无法从输入中解析 albumId: {raw!r}")
+
+
+def parse_anchor_id(raw: str) -> str:
+    """从主播主页链接或纯数字中提取 uid。
+
+    与 `parse_album_id` 不同，这里**不做**「路径最后一段数字」兜底：
+    专辑/声音链接里也可能带数字，若误当成 uid 会抓到错误的主播。
+    """
+    raw = raw.strip()
+    if raw.isdigit():
+        return raw
+    m = _ANCHOR_RE.search(raw)
+    if m:
+        return m.group(1)
+    raise ValueError(f"无法从输入中解析主播 uid（需要 /zhubo/数字 链接或纯数字）: {raw!r}")
 
 
 _RANGE_RE = re.compile(r"^\s*(\d+)?\s*-\s*(\d+)?\s*$")

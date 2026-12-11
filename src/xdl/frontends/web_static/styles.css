@@ -1735,6 +1735,18 @@ input::placeholder {
   font-size: 12px;
 }
 
+.field-pair {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.field-pair input {
+  width: auto;
+  flex: 1;
+  min-width: 0;
+}
+
 .toggle-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

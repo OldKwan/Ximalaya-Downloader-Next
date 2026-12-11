@@ -30,8 +30,10 @@ def build_facade(settings: Settings | None = None) -> Facade:
         return SqliteTaskStore(settings.task_db_path)
 
     from .adapters.favorites import BrowserFavorites
+    from .adapters.anchor_albums import HttpAnchorAlbumsReader
     return Facade(source, sink, settings, store_factory=store_factory,
-                  favorites_reader=BrowserFavorites(settings))
+                  favorites_reader=BrowserFavorites(settings),
+                  anchor_reader=HttpAnchorAlbumsReader(settings))
 
 
 def _build_source(settings: Settings, decoder, risk_recorder):

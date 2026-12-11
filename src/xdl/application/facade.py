@@ -13,23 +13,26 @@ import threading
 from collections.abc import Callable
 
 from ..domain import Quality, TaskState, parse_range, parse_track_id
-from ..errors import XdlError, AuthError, ConfigError
+from ..errors import CancelledByUser, XdlError, AuthError, ConfigError
 from ..ports import (SynchronouslyClosableSource, TaskDeleteResult,
                      TaskQueryResult, TaskSelectionSummary)
 from ..settings import Settings
 from .usecases import (DownloadTrackUseCase, DownloadAlbumUseCase, AlbumResult,
-                       ResumeUseCase, RetryPolicy, RiskRecoveryPolicy, _get_track)
+                       ResumeUseCase, RetryPolicy, RiskRecoveryPolicy,
+                       ResolveThrottle, _get_track)
 
 
 class Facade:
     def __init__(self, source, sink, settings: Settings, store=None,
-                 store_factory: Callable[[], object] | None = None, favorites_reader=None):
+                 store_factory: Callable[[], object] | None = None, favorites_reader=None,
+                 anchor_reader=None):
         self._source = source
         self._sink = sink
         self._settings = settings
         self._store = store
         self._store_factory = store_factory
         self._favorites_reader = favorites_reader
+        self._anchor_reader = anchor_reader
 
     @classmethod
     def from_config(cls, settings: Settings | None = None) -> "Facade":
@@ -146,6 +149,62 @@ class Facade:
         """
         return asyncio.run(self._download_album(target, quality, range_, reporter,
                                                 cancel))
+
+    def _anchor_service(self):
+        from .anchor import AnchorService
+        if self._anchor_reader is None:
+            raise ConfigError("当前装配未提供主播专辑读取能力。")
+        return AnchorService(self._anchor_reader)
+
+    def anchor_albums(self, target: str, reporter=None, cancel=None):
+        """仅列出主播发布的全部专辑（不下载），供核对清单。返回 Anchor。"""
+        if cancel is not None and cancel.is_set():
+            raise CancelledByUser("用户请求停止读取主播专辑。")
+        return self._anchor_service().refresh(target, reporter=reporter,
+                                              cancel=cancel)
+
+    def download_anchor(self, target: str, quality: str | None = None,
+                        reporter=None,
+                        cancel: threading.Event | None = None, *,
+                        anchor=None):
+        """下载主播名下全部专辑的全部音频（最高音质），返回 AnchorResult。"""
+        return asyncio.run(self._download_anchor(target, quality, reporter, cancel, anchor))
+
+    async def _download_anchor(self, target, quality, reporter, cancel=None,
+                               anchor=None):
+        from .anchor import DownloadAnchorUseCase
+        q = Quality(quality or "high")
+        service = None
+        if anchor is None:
+            service = self._anchor_service()
+            anchor = await asyncio.to_thread(service.refresh, target, reporter,
+                                             cancel=cancel)
+        store = self._task_store()
+        stop_event = asyncio.Event()
+        cancel_event = threading.Event()
+        cleanup_signal = self._install_sigint_handler(stop_event, cancel_event)
+        watcher = self._watch_external_cancel(cancel, stop_event, cancel_event)
+        # 一个主播批次共用一个 throttle：13 张专辑遵守同一个全局解析节奏，
+        # 而不是各专辑独立限速叠加成突发。
+        throttle = ResolveThrottle(self._settings.resolve_rate_limit,
+                                   self._settings.resolve_jitter)
+        usecase = DownloadAnchorUseCase(
+            self._source, self._sink, self._settings.download_dir, service,
+            store=store, concurrency=self._settings.max_concurrency,
+            retry=self._retry_policy(), cancel_event=cancel_event,
+            risk_recovery=self._risk_recovery_policy(),
+            throttle=throttle, stop_event=stop_event,
+            cooldown_min=self._settings.anchor_album_cooldown_min,
+            cooldown_max=self._settings.anchor_album_cooldown_max,
+        )
+        try:
+            result = await usecase.execute(target, q, reporter, anchor=anchor)
+            if stop_event.is_set() and not result.stopped:
+                result.stopped = True
+            return result
+        finally:
+            self._cancel_task(watcher)
+            cleanup_signal()
 
     def resume(self, reporter=None,
                cancel: threading.Event | None = None) -> list[AlbumResult]:
@@ -336,14 +395,15 @@ class Facade:
         store = self._task_store()
         cleanup_signal = self._install_sigint_handler(stop_event, cancel_event)
         watcher = self._watch_external_cancel(cancel, stop_event, cancel_event)
-        usecase = DownloadAlbumUseCase(self._source, self._sink,
-                                       self._settings.download_dir,
-                                       concurrency=self._settings.max_concurrency,
-                                       retry=self._retry_policy(),
-                                       store=store,
-                                       stop_event=stop_event,
-                                       cancel_event=cancel_event,
-                                       risk_recovery=self._risk_recovery_policy())
+        usecase = DownloadAlbumUseCase(
+            self._source, self._sink, self._settings.download_dir,
+            concurrency=self._settings.max_concurrency,
+            retry=self._retry_policy(), store=store,
+            stop_event=stop_event, cancel_event=cancel_event,
+            risk_recovery=self._risk_recovery_policy(),
+            throttle=ResolveThrottle(self._settings.resolve_rate_limit,
+                                     self._settings.resolve_jitter),
+        )
         # 全程复用一个 Chrome 会话（共享上下文里按需开 page 并发解析）
         try:
             await self._source.open()

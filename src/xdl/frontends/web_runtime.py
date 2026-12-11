@@ -332,6 +332,43 @@ class WebRuntime:
                     "page": {"limit": limit, "offset": 0, "total": 0},
                     "error": str(exc), "category": exc.category}
 
+    def anchor_snapshot(self, target: str) -> dict:
+        """主播专辑清单快照；读取失败也返回可渲染结构，不让页面整块报错。"""
+        try:
+            return _anchor_snapshot_dict(self._facade.anchor_albums(target))
+        except XdlError as exc:
+            return {"uid": "", "title": "", "total": 0, "albums": [],
+                    "error": str(exc), "category": exc.category}
+
+    def start_anchor_refresh(self, target: str) -> dict:
+        target = target.strip()
+        if not target:
+            raise ValueError("请输入主播主页链接或 UID。")
+
+        def run(reporter, _cancel):
+            # 带上 reporter，让"共 N 张专辑"这类提示出现在运行记录里。
+            return _anchor_snapshot_dict(
+                self._facade.anchor_albums(target, reporter=reporter)
+            )
+
+        return self._start("anchor_refresh", "读取主播专辑", False, run)
+
+    def start_anchor_download(self, target: str,
+                              quality: str | None = None) -> dict:
+        target = target.strip()
+        if not target:
+            raise ValueError("请输入主播主页链接或 UID。")
+        if quality not in {None, "high", "standard", "low"}:
+            raise ValueError("音质必须是 high、standard 或 low。")
+
+        def run(reporter, cancel):
+            result = self._facade.download_anchor(
+                target, quality=quality, reporter=reporter, cancel=cancel,
+            )
+            return _anchor_result_dict(result)
+
+        return self._start("anchor_download", "下载主播专辑", True, run)
+
     def start_favorites_refresh(self) -> dict:
         return self._start("favorites_refresh", "读取我的喜欢", True,
                            lambda reporter, cancel: self._facade.refresh_favorites(
@@ -519,6 +556,9 @@ class WebRuntime:
                 self._operation["result"] = result
                 if self._operation["kind"] in {"favorites_download", "favorites_resume"}:
                     self._operation["message"] = result["album"]["summary"]
+                elif self._operation["kind"] == "anchor_download":
+                    # 主播批次结果用 summary_text()，不再是 album.summary。
+                    self._operation["message"] = result["summary"]
                 self._operation["finished_at"] = _now()
         except CancelledByUser as exc:
             self._finish_error(operation_id, "stopped", exc)
@@ -601,6 +641,39 @@ def _task_counts(tasks: list[dict]) -> dict:
     return counts
 
 
+def _anchor_album_dict(album) -> dict:
+    """AnchorAlbum 是 dataclass，FastAPI 不会自动展开，这里手动转 dict。"""
+    return {
+        "album_id": album.album_id,
+        "title": album.title,
+        "track_count": album.track_count,
+        "is_paid": album.is_paid,
+    }
+
+
+def _anchor_snapshot_dict(anchor) -> dict:
+    return {
+        "uid": anchor.uid,
+        "title": anchor.title,
+        "total": anchor.total,
+        "albums": [_anchor_album_dict(album) for album in anchor.albums],
+    }
+
+
+def _anchor_result_dict(result) -> dict:
+    """AnchorResult 的字段大多是 property，不能用 asdict。"""
+    return {
+        "anchor_title": result.anchor_title,
+        "albums_count": len(result.albums),
+        "downloaded": result.downloaded,
+        "skipped": result.skipped,
+        "failed": result.failed_tracks,
+        "failed_albums": result.failed_albums,
+        "stopped": result.stopped,
+        "summary": result.summary_text(),
+    }
+
+
 def _album_result_dict(result: AlbumResult) -> dict:
     return {
         "album_title": result.album_title,
@@ -622,6 +695,8 @@ def _album_result_dict(result: AlbumResult) -> dict:
 
 
 def _result_stopped(result) -> bool:
+    if isinstance(result, dict) and result.get("stopped"):
+        return True
     if not isinstance(result, dict):
         return False
     album = result.get("album")

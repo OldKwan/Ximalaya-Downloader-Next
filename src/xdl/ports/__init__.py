@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 from .ports import (Decoder, SignProvider, Source, QualityAwareSource, FavoritesReader,
+                    AnchorAlbumsReader, AnchorAlbumsPage,
                     BrowserSessionSource,
                     SynchronouslyClosableSource, MediaSink,
                     TrackResolvingMediaSink,
@@ -8,6 +9,7 @@ from .ports import (Decoder, SignProvider, Source, QualityAwareSource, Favorites
 
 __all__ = [
     "Decoder", "SignProvider", "Source", "QualityAwareSource", "FavoritesReader",
+    "AnchorAlbumsReader", "AnchorAlbumsPage",
     "BrowserSessionSource",
     "SynchronouslyClosableSource", "MediaSink",
     "TrackResolvingMediaSink", "TaskDeleteResult",

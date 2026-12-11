@@ -41,6 +41,17 @@ class FavoritesDownloadRequest(StrictModel):
     exclude_track_ids: list[str] = Field(default_factory=list, max_length=20000)
 
 
+class AnchorAlbumsRequest(StrictModel):
+    """读取主播专辑清单：只需要一个链接或 UID。"""
+    target: str = Field(min_length=1, max_length=500)
+
+
+class AnchorDownloadRequest(StrictModel):
+    """批量下载主播名下全部专辑；音质留空时走设置里的默认值。"""
+    target: str = Field(min_length=1, max_length=500)
+    quality: Literal["high", "standard", "low"] | None = None
+
+
 class GenSignRequest(StrictModel):
     device_info_path: str | None = None
     repeat: int = Field(default=1, ge=1, le=20)
@@ -111,6 +122,10 @@ class SettingsUpdate(StrictModel):
     apk_native_timeout: float | None = Field(default=None, gt=0, le=300)
     apk_max_consecutive_failures: int | None = Field(default=None, ge=1, le=100)
     max_concurrency: int | None = Field(default=None, ge=1, le=16)
+    resolve_rate_limit: float | None = Field(default=None, ge=0, le=100)
+    resolve_jitter: float | None = Field(default=None, ge=0, le=60)
+    anchor_album_cooldown_min: float | None = Field(default=None, ge=0, le=3600)
+    anchor_album_cooldown_max: float | None = Field(default=None, ge=0, le=3600)
     resolve_timeout: int | None = Field(default=None, ge=1, le=300)
     http_timeout: int | None = Field(default=None, ge=1, le=1800)
     max_attempts: int | None = Field(default=None, ge=1, le=20)
@@ -309,6 +324,22 @@ def create_app(runtime: WebRuntime | None = None) -> FastAPI:
     @app.post("/api/operations/favorites-resume", status_code=202)
     def favorites_resume():
         return service.start_favorites_resume()
+
+    @app.get("/api/anchor")
+    def anchor(target: str = Query(default="", max_length=500)):
+        """主播专辑清单快照；空 target 走统一的 ValueError -> 400 响应。"""
+        target = target.strip()
+        if not target:
+            raise ValueError("请输入主播主页链接或 UID。")
+        return service.anchor_snapshot(target)
+
+    @app.post("/api/operations/anchor-refresh", status_code=202)
+    def anchor_refresh(body: AnchorAlbumsRequest):
+        return service.start_anchor_refresh(body.target)
+
+    @app.post("/api/operations/anchor-download", status_code=202)
+    def anchor_download(body: AnchorDownloadRequest):
+        return service.start_anchor_download(body.target, quality=body.quality)
 
     @app.post("/api/operations/formats", status_code=202)
     def formats(body: TargetRequest):

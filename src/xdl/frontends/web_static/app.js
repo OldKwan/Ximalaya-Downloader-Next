@@ -43,6 +43,16 @@ const favorites = {
   renderKey: "",
 };
 
+// 主播清单是一次性快照（后端不落库）。reviewedTarget 绑定用户真正核对过的清单；
+// 输入框变化即标记 stale，必须重新读取后才能下载，避免下载对象与展示清单脱节。
+const anchor = {
+  reviewedTarget: "",
+  pendingTarget: "",
+  stale: false,
+  data: null,
+  request: 0,
+};
+
 const polling = {
   timer: null,
   running: false,
@@ -77,6 +87,8 @@ const operationLabels = {
   favorites_refresh: "读取我的喜欢",
   favorites_download: "下载我的喜欢",
   favorites_resume: "恢复收藏下载",
+  anchor_refresh: "读取主播专辑",
+  anchor_download: "下载主播专辑",
 };
 
 async function api(path, options = {}) {
@@ -519,8 +531,9 @@ function switchView(view) {
   });
   if (view === "diagnostics" && !state.riskLoaded) loadRiskReport();
   if (view === "favorites") loadFavorites();
-  // The same operation controls remain reachable from both download entry points.
-  if (["tasks", "favorites"].includes(view)) {
+  if (view === "anchor") renderAnchorAlbums(anchor.data);
+  // The same operation controls remain reachable from all download entry points.
+  if (["tasks", "favorites", "anchor"].includes(view)) {
     $(`#view-${view} .page-heading`).after($("#operation-strip"));
   }
   if (view === "tasks" && Date.now() - polling.lastTaskRefreshAt > IDLE_TASK_POLL_MS) {
@@ -912,6 +925,7 @@ function renderOperation() {
     : "XDL · 下载任务";
   handleOperationTerminal(operation);
   renderFavoritesActions();
+  renderAnchorActions();
 }
 
 function handleOperationTerminal(operation) {
@@ -943,6 +957,22 @@ function handleOperationTerminal(operation) {
       if (state.view === "favorites") loadFavorites();
     }, 100);
   }
+  if (operation.kind === "anchor_refresh") {
+    if (operation.status === "succeeded") {
+      // 清单挂在操作结果里（后端不落库），完成后把结果填回主播区块。
+      window.setTimeout(() => loadAnchorResult(operation.id), 100);
+    } else {
+      // 读取失败不能沿用旧清单作为“已核对”状态。
+      anchor.stale = true;
+      renderAnchorAlbums(anchor.data);
+    }
+  }
+  if (operation.kind === "anchor_download") {
+    window.setTimeout(() => {
+      loadTaskPage();
+      if (anchor.reviewedTarget) loadAnchorSnapshot();
+    }, 100);
+  }
 }
 
 async function loadOperationResult(operationId) {
@@ -965,6 +995,10 @@ function shouldShowResult(operation) {
   }
   if (operation.kind === "resume") {
     return operation.result.albums?.some((item) => item.failed?.length || item.risk_control || item.incomplete);
+  }
+  if (operation.kind === "anchor_download") {
+    const result = operation.result;
+    return Boolean(result?.failed_albums?.length || Number(result?.failed) > 0);
   }
   return false;
 }
@@ -997,6 +1031,14 @@ function resultMarkup(operation) {
   }
   if (["download_album", "favorites_download", "favorites_resume"].includes(operation.kind)) return albumMarkup(result.album);
   if (operation.kind === "resume") return (result.albums || []).map(albumMarkup).join("");
+  if (operation.kind === "anchor_download") {
+    const failures = (result.failed_albums || []).map((item) => {
+      const title = Array.isArray(item) ? item[0] : item?.title;
+      const error = Array.isArray(item) ? item[1] : item?.error;
+      return `<li>专辑《${escapeHtml(title || "—")}》：${escapeHtml(error || "—")}</li>`;
+    }).join("");
+    return `<p class="result-summary">${escapeHtml(result.summary || "批次下载已完成")}</p>${failures ? `<h3>失败专辑</h3><ul>${failures}</ul>` : ""}`;
+  }
   return `<pre class="json-output">${escapeHtml(JSON.stringify(result, null, 2))}</pre>`;
 }
 
@@ -1585,6 +1627,116 @@ async function changeFavoritesPage(direction) {
   }
 }
 
+/* ---------- 主播批次下载 ---------- */
+
+function anchorTarget() {
+  return $("#anchor-target").value.trim();
+}
+
+function renderAnchorActions() {
+  const busy = state.operation?.status === "running";
+  const rows = anchor.data?.albums || [];
+  $("#anchor-refresh").disabled = busy;
+  // 下载只接受已核对且未失效的清单，绝不跟随输入框里的新目标。
+  $("#anchor-download").disabled = busy || anchor.stale
+    || !anchor.reviewedTarget || rows.length === 0;
+}
+
+function renderAnchorAlbums(data) {
+  anchor.data = data || null;
+  const rows = Array.isArray(data?.albums) ? data.albums : [];
+  const total = Number(data?.total || rows.length || 0);
+  const title = data?.title || data?.anchor_title || "";
+  const error = data?.error || "";
+  $("#anchor-identity").textContent = data?.uid
+    ? `UID ${data.uid}${title ? ` · ${title}` : ""}`
+    : "读取主播主页下发布的全部专辑，逐张复用专辑下载引擎。";
+  const summary = error
+    || (data
+      ? `《${title || "主播"}》共 ${total} 张专辑${rows.length < total ? `（已列出 ${rows.length} 张）` : ""}。`
+      : "输入主播链接并点击「读取专辑」查看清单。");
+  $("#anchor-message").textContent = anchor.stale && !error
+    ? "输入已变更或上次读取未完成，当前清单不可用于下载；请点击「读取专辑」重新核对。"
+    : summary;
+  $("#anchor-table").innerHTML = rows.map((album, index) => `
+    <tr>
+      <td>${index + 1}</td>
+      <td><strong>${escapeHtml(album.title)}</strong><span class="favorite-album">ID ${escapeHtml(album.album_id)}</span></td>
+      <td>${Number(album.track_count || 0)} 集</td>
+      <td>${album.is_paid ? "付费" : "免费"}</td>
+    </tr>`).join("");
+  $("#anchor-empty").classList.toggle("is-hidden", rows.length > 0);
+  $("#anchor-empty h2").textContent = error ? "暂时无法读取专辑" : "读取主播专辑";
+  $("#anchor-empty p").textContent = error
+    || (anchor.stale ? "请重新点击「读取专辑」核对后再下载。"
+      : "粘贴主播主页链接或 UID，先核对清单再批量下载。");
+  renderAnchorActions();
+}
+
+async function loadAnchorSnapshot() {
+  const target = anchor.reviewedTarget;
+  if (!target) return false;
+  const request = ++anchor.request;
+  $("#anchor-table-wrap").setAttribute("aria-busy", "true");
+  try {
+    const payload = await api(`/api/anchor?target=${encodeURIComponent(target)}`);
+    if (request !== anchor.request) return false;
+    renderAnchorAlbums(payload);
+    return true;
+  } catch (error) {
+    if (request !== anchor.request) return false;
+    renderAnchorAlbums({ ...(anchor.data || {}), error: error.message });
+    return false;
+  } finally {
+    if (request === anchor.request) {
+      $("#anchor-table-wrap").setAttribute("aria-busy", "false");
+    }
+  }
+}
+
+async function loadAnchorResult(operationId) {
+  // 与 loadAnchorSnapshot 共用 token：旧响应即使晚到也不能覆盖新清单。
+  const target = anchor.pendingTarget;
+  const request = ++anchor.request;
+  try {
+    const payload = await api("/api/operation?include_result=true");
+    const operation = payload.operation;
+    if (request !== anchor.request) return;
+    if (!operation || operation.id !== operationId || !operation.result || !target) return;
+    anchor.reviewedTarget = target;
+    // 读取期间用户又改了输入框：清单已核对，但当前输入未核对，仍保持 stale。
+    anchor.stale = anchorTarget() !== target;
+    renderAnchorAlbums(operation.result);
+  } catch (error) {
+    console.warn("载入主播专辑清单失败", error);
+  }
+}
+
+function startAnchorRefresh() {
+  const target = anchorTarget();
+  if (!target) {
+    toast("请先填写主播主页链接或 UID。", "error");
+    $("#anchor-target").focus();
+    return;
+  }
+  // 先把本次读取的目标和操作绑定；成功回填前清单一律不可用。
+  anchor.pendingTarget = target;
+  anchor.stale = true;
+  renderAnchorAlbums(anchor.data);
+  startOperation("/api/operations/anchor-refresh", { target });
+}
+
+function startAnchorDownload() {
+  const target = anchor.reviewedTarget;
+  if (!target || anchor.stale) {
+    toast("请先读取主播专辑并核对清单。", "error");
+    $("#anchor-target").focus();
+    return;
+  }
+  if (!requireApkLogin()) return;
+  startOperation("/api/operations/anchor-download", { target, quality: "high" });
+}
+
 document.addEventListener("click", (event) => {
   const view = event.target.closest("[data-view]");
   if (view) switchView(view.dataset.view);
@@ -1638,6 +1790,8 @@ document.addEventListener("click", (event) => {
     "favorites-resume": () => startOperation("/api/operations/favorites-resume"),
     "favorites-download-all": () => startFavoritesDownload(true),
     "favorites-download-picked": () => startFavoritesDownload(false),
+    "anchor-refresh": startAnchorRefresh,
+    "anchor-download": startAnchorDownload,
     "favorites-select-all": () => {
       favorites.all = true;
       favorites.picked.clear();
@@ -1734,6 +1888,12 @@ $("#favorites-page-check").addEventListener("change", (event) => {
   renderFavorites();
 });
 
+$("#anchor-target").addEventListener("input", () => {
+  // 目标一变，旧清单就不再是可下载状态；必须重新读取核对。
+  anchor.stale = true;
+  renderAnchorAlbums(anchor.data);
+});
+
 $("#task-search").addEventListener("input", (event) => {
   state.search = event.target.value;
   state.page.offset = 0;
@@ -1755,5 +1915,6 @@ document.addEventListener("visibilitychange", () => {
 });
 
 setDownloadMode("album");
+renderAnchorAlbums(null);
 await loadBootstrap();
 scheduleRuntimeRefresh(500);

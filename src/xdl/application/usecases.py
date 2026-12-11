@@ -115,6 +115,39 @@ async def _sleep_with_stop(seconds: float, stop_event, cancel_event) -> bool:
     return True
 
 
+class ResolveThrottle:
+    """受保护解析接口的速率限制器（平滑间隔 + 随机抖动，可取消）。
+
+    ``rate`` 是每秒允许的解析请求数；0 表示禁用（仅保留抖动，等同旧行为）。
+    用单调时钟 ``time.monotonic()`` 而非 wall clock，避免系统校时破坏间隔。
+    并发安全：先取锁占住下一个时隙，再在锁外等待，避免持锁睡眠阻塞其他集。
+    可被 ``stop_event`` / ``cancel_event`` 中断，保证 Ctrl-C 与 WebUI 停止即时响应。
+    """
+
+    def __init__(self, rate: float = 0.0, jitter: float = 0.3):
+        self._interval = 1.0 / rate if rate > 0 else 0.0
+        self._jitter = max(0.0, jitter)
+        self._lock = asyncio.Lock()
+        self._next_slot = 0.0
+
+    async def acquire(self, stop_event=None, cancel_event=None) -> bool:
+        """等待到自己的解析时隙；返回 False 表示被停止。"""
+        if self._interval <= 0 and self._jitter <= 0:
+            return True
+        loop = asyncio.get_running_loop()
+        async with self._lock:
+            now = loop.time()
+            # 用 monotonic 时间排时隙；抖动计入实际开始时间，下一次时隙必须
+            # 从该开始时间起算，否则相邻请求间隔会被抖动抵消、突破速率上限。
+            start = max(now, self._next_slot) + random.uniform(0, self._jitter)
+            wait = start - now
+            self._next_slot = start + self._interval
+        if wait > 0 and not await _sleep_with_stop(wait, stop_event, cancel_event):
+            return False
+        return not ((stop_event is not None and stop_event.is_set()) or
+                    (cancel_event is not None and cancel_event.is_set()))
+
+
 async def _await_risk_recovery(source: Source, probe_track_ids: list[str],
                                policy: RiskRecoveryPolicy,
                                reporter: ProgressReporter | None,
@@ -383,7 +416,8 @@ class DownloadAlbumUseCase:
                  store: TaskStore | None = None,
                  stop_event: asyncio.Event | None = None,
                  cancel_event: threading.Event | None = None,
-                 risk_recovery: RiskRecoveryPolicy | None = None):
+                 risk_recovery: RiskRecoveryPolicy | None = None,
+                 throttle: ResolveThrottle | None = None):
         self._source = source
         self._sink = sink
         self._download_dir = download_dir
@@ -405,6 +439,9 @@ class DownloadAlbumUseCase:
         self._stop_event = stop_event
         self._cancel_event = cancel_event
         self._risk_recovery = risk_recovery or RiskRecoveryPolicy()
+        # 解析节流：由 Facade 统一装配并在整个主播批次内共享；直接构造用例
+        # 时不传则退回旧的 0~0.3s 纯抖动，保持库 API 与既有测试行为不变。
+        self._throttle = throttle
 
     async def execute(self, target: str, quality: Quality,
                       start: int | None = None, end: int | None = None,
@@ -652,7 +689,14 @@ class DownloadAlbumUseCase:
                 async with resolve_sem:
                     if self._is_stopping():
                         return
-                    await asyncio.sleep(random.uniform(0, 0.3))   # 轻微错峰
+                    if self._throttle is not None:
+                        # 受保护解析接口的统一限速（平滑间隔 + 抖动），
+                        # 与下载阶段解耦：只占用解析时隙，不阻塞 CDN 下载。
+                        if not await self._throttle.acquire(
+                                self._stop_event, self._cancel_event):
+                            return
+                    else:
+                        await asyncio.sleep(random.uniform(0, 0.3))  # 旧行为：轻微错峰
                     if self._is_stopping():
                         return
                     # 错峰等待期间，其他集可能在下载阶段（含 APK sink 刷

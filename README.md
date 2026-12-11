@@ -10,7 +10,7 @@
 
 </div>
 
-下载**你有权访问的**喜马拉雅内容。支持单曲、整张专辑、区间下载、断点续传、失败重试和任务恢复，提供 WebUI、CLI 和 Python API 三种用法。
+下载**你有权访问的**喜马拉雅内容。支持单曲、整张专辑、主播批量、区间下载、断点续传、失败重试和任务恢复，提供 WebUI、CLI 和 Python API 三种用法。
 
 > 本工具不破解付费内容、不绕过登录与授权。能不能下载取决于你的账号权限。
 
@@ -31,6 +31,7 @@ xdl web
 xdl login                      # 首次登录（浏览器打开，按终端提示确认）
 xdl track <链接或 trackId>      # 下载单个音频
 xdl album <链接或 albumId>      # 下载整张专辑
+xdl anchor <主播URL>            # 下载主播发布的全部专辑
 ```
 
 默认下载到当前目录下的 `downloads`。
@@ -46,6 +47,9 @@ xdl track -F <链接或ID>                 # 只列出可用音质格式，不�
 xdl album <链接或ID>                    # 下载整张专辑
 xdl album <链接或ID> --range 1-20       # 只下载指定区间（1-20 / 5- / -10 / 7）
 xdl album <链接或ID> --quality high     # high / standard / low
+xdl anchor <主播URL>                    # 下载主播发布的全部专辑（也接受 /zhubo/<uid> 或纯数字 uid）
+xdl anchor <主播URL> --list             # 只列出主播的专辑清单，不下载
+xdl anchor <主播URL> --quality high     # 指定音质；anchor 默认 high，即当前账号可用的最高档
 xdl resume                             # 继续上次未完成的下载
 xdl risk-report                        # 汇总本地风控记录（离线，不发请求）
 xdl gen-sign                           # 自检签名链路
@@ -91,6 +95,26 @@ APK 后端的登录在 WebUI 里完成最省事：设置页把「音源后端」
 - 遇到已识别的风控信号会停下整批，同一批次只提示一次，其余项目保留待恢复。
 - 加 `--risk-poll`（默认关闭）可在风控后自动等待并低频探测，解除后按原并发继续；超时则回落为等待人工 `xdl resume`。等待参数见 `--risk-poll-initial-wait`、`--risk-poll-max-duration`，WebUI 在「风控自动恢复」区可配置。
 
+### 主播批次下载
+
+`xdl anchor <主播URL>` 从主播主页（`https://www.ximalaya.com/zhubo/<uid>`）读取公开的发布专辑清单，逐张复用专辑下载引擎。整个批次共用一个音源会话与任务库；单张专辑失败只记入末尾汇总，不中断其余专辑。可先用 `--list` 核对清单，再决定是否下载。
+
+**频率限制**：批量解析受保护播放地址是触发风控的主要来源。对所有专辑与主播批量下载默认启用解析节流（单曲只解析一次，不节流；`--resolve-rate 2`，即每秒最多 2 次解析 + 随机抖动），主播批次还会让全部专辑共用这一个节流器、并在专辑之间随机停顿 5–15 秒模拟真人节奏。可用 `--resolve-rate 0` 关闭节流、`--anchor-cooldown 10 30` 调整冷却区间（两个数字分别为最小/最大秒数），WebUI 的「设置」面板中对应「解析速率上限」「解析抖动上限」「专辑间冷却」字段（抖动上限对应 `resolve_jitter`，叠加在节流间隔上的随机量，默认 0.3 秒；命令行暂无对应开关）。降低速率更安全但整体更慢；遇到风控时优先调低 `--resolve-rate` 而不是提高并发。
+
+文件按主播、专辑两级存放，每集以专辑内序号补零开头：
+
+```text
+downloads/
+└─ 读首诗再睡觉/
+   └─ 专辑名/
+      ├─ 01 第一集.mp3
+      └─ 02 第二集.m4a
+```
+
+即 `downloads/<主播名>/<专辑名>/NN 标题.ext`，扩展名由实际选中的音质决定。和单曲、专辑一样，**仅下载账号有权访问的音频，不破解付费内容**；账号无权播放的付费曲目会记为失败，并在汇总里列出原因。
+
+整批下载途中按 `Ctrl-C`（WebUI 点「停止」）会优雅停止当前批次，已完成的专辑与每集的 `.part` 进度都会保留；之后运行 `xdl resume` 即可续传未完成的专辑。
+
 WebUI 默认只监听本机回环地址，**没有远程访问认证**，不要直接暴露到公网。
 
 ## 本地数据
@@ -116,6 +140,8 @@ from xdl import Facade
 app = Facade.from_config()
 app.download_track("<链接或ID>", quality="standard")
 app.download_album("<链接或ID>", quality="standard", range_="1-20")
+app.anchor_albums("<主播URL>")          # 只取专辑清单
+app.download_anchor("<主播URL>")        # 逐张专辑下载，返回 AnchorResult
 app.resume()
 ```
 

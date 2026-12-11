@@ -6,6 +6,7 @@ MVP 给保守默认值；环境变量/命令行覆盖等留待后续。
 """
 from __future__ import annotations
 
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -49,6 +50,17 @@ class Settings:
     # 下载并发（作用于匿名 CDN 下载）；受保护解析默认串行——
     # 2026-07-11 实测解析 K=4 已触发 3005，APK 通道解析恒为串行。
     max_concurrency: int = 1
+
+    # 解析节流：限制受保护解析接口（baseInfo 等）的请求速率，平滑间隔 + 抖动。
+    # 2 QPS 是保守默认——批量下载数千集时，仅靠并发=1 + 0~0.3s 抖动仍会
+    # 累积到触发平台频率限制；0 表示禁用（退回旧的纯抖动行为）。
+    resolve_rate_limit: float = 2.0
+    resolve_jitter: float = 0.3      # 每次解析前的随机抖动上限（秒）
+
+    # 主播批次：专辑之间的随机冷却（秒）。13 张专辑连续解析数千集，
+    # 在专辑切换处插入 5~15s 随机停顿，模拟真人浏览节奏、给平台计数窗口回落。
+    anchor_album_cooldown_min: float = 5.0
+    anchor_album_cooldown_max: float = 15.0
 
     # 错误分级退避重试（见 errors.py / 架构 §5「错误模型」）
     max_attempts: int = 3              # 单任务即时重试上限
@@ -120,6 +132,18 @@ class Settings:
     def __post_init__(self):
         if self.max_concurrency < 1:
             raise ConfigError("异步并发数必须是大于 0 的整数。")
+        if (not math.isfinite(self.resolve_rate_limit)
+                or not 0 <= self.resolve_rate_limit <= 100):
+            raise ConfigError("解析速率必须是 0~100 之间的有限数值（0 表示禁用节流）。")
+        if (not math.isfinite(self.resolve_jitter)
+                or not 0 <= self.resolve_jitter <= 60):
+            raise ConfigError("解析抖动必须是 0~60 之间的有限秒数。")
+        if (not math.isfinite(self.anchor_album_cooldown_min)
+                or not math.isfinite(self.anchor_album_cooldown_max)
+                or not 0 <= self.anchor_album_cooldown_min <= 3600
+                or not 0 <= self.anchor_album_cooldown_max <= 3600
+                or self.anchor_album_cooldown_max < self.anchor_album_cooldown_min):
+            raise ConfigError("专辑冷却区间必须是 0~3600 之间的有限秒数，且最小值不大于最大值。")
         self.browser = (self.browser or "auto").strip().lower()
         if self.browser not in platform.BROWSER_CHOICES:
             raise ConfigError(

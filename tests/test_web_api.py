@@ -110,6 +110,22 @@ class FakeRuntime:
     def request_stop(self):
         return {"status": "running", "stop_requested": True}
 
+    def anchor_snapshot(self, target):
+        self.calls.append(("anchor_snapshot", target))
+        return {
+            "uid": "47841410", "title": "读首诗再睡觉", "total": 1,
+            "albums": [{"album_id": "1001", "title": "专辑一",
+                        "track_count": 3, "is_paid": False}],
+        }
+
+    def start_anchor_refresh(self, target):
+        self.calls.append(("anchor_refresh", target))
+        return {"id": "10", "status": "running"}
+
+    def start_anchor_download(self, target, quality=None):
+        self.calls.append(("anchor_download", target, quality))
+        return {"id": "11", "status": "running"}
+
     def update_settings(self, changes):
         self.calls.append(("settings", changes))
         return changes
@@ -371,3 +387,50 @@ def test_task_selection_routes_validate_payload():
     # 不认识的字段一律拒绝（StrictModel）
     bad = {"ids": [1], "force": True}
     assert client.post("/api/tasks/delete", json=bad).status_code == 422
+
+
+def test_web_api_anchor_snapshot_contract():
+    """GET /api/anchor 返回清单结构；空 target 走 ValueError -> 400。"""
+    runtime = FakeRuntime()
+    with TestClient(create_app(runtime)) as client:
+        ok = client.get("/api/anchor", params={"target": "47841410"})
+        blank = client.get("/api/anchor", params={"target": "   "})
+        missing = client.get("/api/anchor")
+
+    assert ok.status_code == 200
+    body = ok.json()
+    assert (body["uid"], body["title"], body["total"]) == (
+        "47841410", "读首诗再睡觉", 1)
+    assert body["albums"][0]["album_id"] == "1001"
+    assert ("anchor_snapshot", "47841410") in runtime.calls
+    assert blank.status_code == 400
+    assert "请输入主播" in blank.json()["detail"]
+    assert missing.status_code == 400
+
+
+def test_web_api_anchor_operations_contract():
+    """anchor-refresh / anchor-download 返回 202，非法 quality 与空 target 被拒。"""
+    runtime = FakeRuntime()
+    with TestClient(create_app(runtime)) as client:
+        refresh = client.post("/api/operations/anchor-refresh",
+                              json={"target": "47841410"})
+        download = client.post("/api/operations/anchor-download",
+                               json={"target": "47841410", "quality": "high"})
+        default_q = client.post("/api/operations/anchor-download",
+                               json={"target": "47841410"})
+        bad_quality = client.post("/api/operations/anchor-download",
+                                  json={"target": "47841410", "quality": "ultra"})
+        empty = client.post("/api/operations/anchor-refresh",
+                            json={"target": ""})
+        extra = client.post("/api/operations/anchor-download",
+                            json={"target": "47841410", "force": True})
+
+    assert refresh.status_code == 202
+    assert download.status_code == 202
+    assert default_q.status_code == 202
+    assert ("anchor_refresh", "47841410") in runtime.calls
+    assert ("anchor_download", "47841410", "high") in runtime.calls
+    assert ("anchor_download", "47841410", None) in runtime.calls
+    assert bad_quality.status_code == 422
+    assert empty.status_code == 422        # StrictModel min_length=1
+    assert extra.status_code == 422        # extra=forbid

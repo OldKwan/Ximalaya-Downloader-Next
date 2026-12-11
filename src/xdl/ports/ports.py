@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
-from ..domain import Track, Album, DownloadTask, TaskState, Quality
+from ..domain import Track, Album, AnchorAlbum, DownloadTask, TaskState, Quality
 from ..domain.favorites import FavoritesIdentity, FavoritesPage
 
 
@@ -17,6 +17,20 @@ class FavoritesReader(Protocol):
     def identity(self, *, refresh: bool = False) -> FavoritesIdentity: ...
     def page(self, page: int) -> FavoritesPage: ...
     def session_cookies(self) -> list[dict]: ...
+
+
+@dataclass(frozen=True)
+class AnchorAlbumsPage:
+    """主播发布专辑的一页（一次请求可能就取全）。"""
+    albums: list[AnchorAlbum]
+    total: int
+
+
+@runtime_checkable
+class AnchorAlbumsReader(Protocol):
+    """读取某个主播名下的全部专辑（公开接口，不依赖收藏账号）。"""
+    def identity(self, uid: str) -> str: ...
+    def albums(self, uid: str) -> AnchorAlbumsPage: ...
 
 
 @runtime_checkable
