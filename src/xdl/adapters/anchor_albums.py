@@ -70,19 +70,24 @@ class HttpAnchorAlbumsReader:
             "Accept": "application/json, text/plain, */*",
         }
         timeout = getattr(self.settings, "resolve_timeout", 30)
-        try:
-            if getattr(self.settings, "source_impersonate", None):
-                from curl_cffi import requests as client
-                resp = client.get(url, params=params, headers=headers,
-                                  impersonate=self.settings.source_impersonate,
-                                  timeout=timeout)
-            else:
-                import requests
-                resp = requests.get(url, params=params, headers=headers,
-                                    timeout=timeout)
-        except Exception as exc:
+        # 代理间歇性 502 时重试（curl_cffi 在代理下成功率低，统一用 requests）。
+        import requests as req
+        resp = None
+        last_exc = None
+        for attempt in range(5):
+            try:
+                resp = req.get(url, params=params, headers=headers,
+                               timeout=timeout)
+                if resp.status_code == 200:
+                    break
+            except Exception as exc:
+                last_exc = exc
+            if attempt < 4:
+                import time
+                time.sleep(min(0.5 * (attempt + 1), 3.0))
+        if resp is None or resp.status_code != 200:
             # 网络异常可能带 URL/头，避免泄漏到错误信息里。
-            raise NetworkError("读取主播专辑列表失败，请检查网络后重试。") from exc
+            raise NetworkError("读取主播专辑列表失败，请检查网络后重试。") from last_exc
         if resp.status_code == 429:
             raise RiskControlError("主播专辑接口触发频率限制，请稍后重试。")
         if resp.status_code != 200:

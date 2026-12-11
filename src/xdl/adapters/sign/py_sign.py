@@ -280,8 +280,16 @@ class PySignProvider:
         self._device_info_path = device_info_path or sign_conf.default_device_info_path()
         self._key = key
         self._report_url = report_url
-        # 保留 cache_ttl 参数以兼容已有调用方；当前实现不缓存签名响应。
-        _ = cache_ttl
+        # cache_ttl 默认不缓存（平台签名有时效性，保守起见每次上报）。
+        # 批量下载且网络/上报较慢时，可通过 XDL_SIGN_CACHE_TTL 启用短期缓存：
+        # 实测同一 sign 约 30s 内可复用（60s 后返回 ret=1001），保守取 25s。
+        import os
+        env_ttl = os.environ.get("XDL_SIGN_CACHE_TTL")
+        self._cache_ttl = float(env_ttl) if env_ttl is not None else 0.0
+        if self._cache_ttl <= 0:
+            _ = cache_ttl
+        self._cached_sign: str | None = None
+        self._cached_at: float = 0.0
         self._http_timeout = http_timeout
         self._user_agent = user_agent
         # 设备指纹只加载一次；可通过 reload() 替换（实验换身）。
@@ -298,6 +306,8 @@ class PySignProvider:
     def close(self) -> None:
         with self._lock:
             self._device_info = None
+            self._cached_sign = None
+            self._cached_at = 0.0
 
     def sign(self) -> str:
         """返回形如 "{cadd}&&{sid}" 的 xm-sign 字符串。
@@ -308,8 +318,17 @@ class PySignProvider:
         with self._lock:
             if self._device_info is None:
                 self.open()
+            if self._cache_ttl > 0 and self._cached_sign:
+                import time
+                if time.monotonic() - self._cached_at < self._cache_ttl:
+                    return self._cached_sign
             cadd, sid = self._fresh_report()
-            return f"{cadd}&&{sid}"
+            sign = f"{cadd}&&{sid}"
+            if self._cache_ttl > 0:
+                import time
+                self._cached_sign = sign
+                self._cached_at = time.monotonic()
+            return sign
 
     def reload(self, device_info: dict | None = None) -> None:
         """替换当前设备指纹。
@@ -415,7 +434,10 @@ class PySignProvider:
 
     # ---- 调试辅助 ----
     def invalidate_cache(self) -> None:
-        """兼容旧调用方；当前签名响应不缓存，因此无需执行任何操作。"""
+        """清除短期签名缓存（换身/风控恢复时调用）。"""
+        with self._lock:
+            self._cached_sign = None
+            self._cached_at = 0.0
 
     def device_info(self) -> dict:
         if self._device_info is None:
